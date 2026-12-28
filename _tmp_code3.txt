@@ -1,0 +1,1406 @@
+/* =========================================================================
+ * 지각비 정산 PWA Web API — 2026-12-28 (초안 v1.0.0)
+ *  · 새 구글 시트 「지각비 정산 관리」 (이 스크립트가 setupAll() 로 생성·초기화)
+ *      탭: 설정 / 마감반배정 / 출근기록 / 휴무월차 / 메모인정 / 월별정산요약 / USERS(숨김)
+ *  · 4명 고정(정승우·이민기·백두현·최준수) 로그인 — 첫 로그인 때 본인 비밀번호 설정
+ *      (공백 없는 4~20자) → USERS 탭에 SHA-256(salt:비번) 해시로 저장.
+ *      정승우만 관리자(관리자 세팅 + 다른 멤버 비밀번호 초기화).
+ *  · 세션 토큰은 ScriptProperties 에 토큰의 SHA-256 해시로 보관(30일).
+ *  · 사진 인증: 업로드한 서버시간 기준으로 기록, 사진은 드라이브 폴더
+ *      「지각비정산_출근사진」에 저장(파일ID만 시트에 기록, 조회는 로그인 토큰 필요).
+ *  · 공용정산 연동: syncLateFeeToGongyong(yymm) — 2611월 이하는 절대 안 덮어씀.
+ *  · POST body(JSON): { action, token, ... }
+ * ========================================================================= */
+
+var LF_API_VERSION = '1.0.0';
+var LF_TZ = 'Asia/Seoul';
+var LF_MEMBERS = ['정승우', '이민기', '백두현', '최준수'];
+var LF_SHORT = { '정승우': '승', '이민기': '민', '백두현': '백', '최준수': '최' };
+var LF_ADMIN = '정승우';
+var LF_SHEET_TITLE = '지각비 정산 관리';
+var LF_PROP_SS = 'SPREADSHEET_ID';
+var LF_PROP_PHOTO = 'PHOTO_FOLDER_ID';
+var LF_PROP_SESSIONS = 'LF_SESSIONS_V1';
+var LF_PROP_LASTSYNC = 'LF_LAST_SYNC_V1';
+var LF_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30일
+var LF_GONGYONG_ID = '1yUT6wf2YL58C-L6ydgz1mli0mnFjNPT_EYW-amU7OOU';
+var LF_SYNC_MIN_KEY = 2612; // 2612월부터만 반영 (2611월 이하 확정 월 불변)
+var LF_PHOTO_FOLDER_NAME = '지각비정산_출근사진';
+var LF_MAX_PHOTO_BYTES = 6 * 1024 * 1024; // 6MB
+
+var LF_TAB = {
+  settings: '설정',
+  assign: '마감반배정',
+  records: '출근기록',
+  leaves: '휴무월차',
+  votes: '메모인정',
+  summary: '월별정산요약',
+  users: 'USERS'
+};
+
+var LF_SETTING_DEFS = [
+  { code: 'generalTime', label: '일반 기준시간', value: '10:00', unit: 'HH:MM', desc: '일반(오픈반 포함) 출근 기준 시간' },
+  { code: 'closingTime', label: '마감 기준시간', value: '14:00', unit: 'HH:MM', desc: '마감반 출근 기준 시간' },
+  { code: 'lateFeePerCase', label: '지각비 단가(건당)', value: '10000', unit: '원', desc: '지각 1건당 기본 지각비' },
+  { code: 'lateFeePerMin', label: '지각비 단가(분당)', value: '0', unit: '원/분', desc: '지각 1분당 추가 금액 (0이면 건당만)' },
+  { code: 'monthlyLeaveAllowance', label: '월차 미사용 수당', value: '200000', unit: '원', desc: '그 달 월차를 다 안 쓰면 받는 금액' },
+  { code: 'monthlyLeaveLimit', label: '월차 허용 횟수', value: '1', unit: '회/월', desc: '한 달에 쓸 수 있는 월차 횟수' },
+  { code: 'halfLeaveLimit', label: '반차 허용 횟수', value: '2', unit: '회/월', desc: '월차 미사용 시 쓸 수 있는 반차 횟수' }
+];
+
+var LF_DEFAULT_ASSIGN = [
+  { id: 'W1', start: '2026-12-06', end: '2026-12-12', owner: '정승우' },
+  { id: 'W2', start: '2026-12-13', end: '2026-12-19', owner: '이민기' },
+  { id: 'W3', start: '2026-12-20', end: '2026-12-26', owner: '최준수' },
+  { id: 'W4', start: '2026-12-27', end: '2027-01-02', owner: '백두현' }
+];
+
+/* ── 진입점 ─────────────────────────────────────────────── */
+function doGet(e) {
+  var p = (e && e.parameter) || {};
+  try {
+    if (p.action === 'photo' && p.id && p.token) {
+      var nm = lfVerifyToken_(p.token);
+      if (!nm) return lfJson_({ ok: false, code: 'UNAUTHORIZED', message: '로그인이 필요합니다.' });
+      return lfJson_(lfGetPhoto_(p.id));
+    }
+  } catch (err) {
+    return lfJson_({ ok: false, code: 'SERVER_ERROR', message: String(err && err.message ? err.message : err) });
+  }
+  return lfJson_({ ok: true, service: 'latefee-settlement', apiVersion: LF_API_VERSION });
+}
+
+function doPost(e) {
+  var p = {};
+  try {
+    p = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+  } catch (err) {
+    return lfJson_({ ok: false, code: 'BAD_REQUEST', message: '요청 형식이 올바르지 않아요.' });
+  }
+  var action = String(p.action || '');
+  try {
+    if (action === 'ping') return lfJson_({ ok: true, pong: true, apiVersion: LF_API_VERSION });
+    if (action === 'checkName') return lfJson_(lfCheckName_(p));
+    if (action === 'init') return lfJson_(lfInit_(p));
+    if (action === 'login') return lfJson_(lfLogin_(p));
+
+    /* ── 여기부터는 전부 로그인 토큰 필요 ── */
+    var name = lfVerifyToken_(p.token);
+    if (!name) return lfJson_({ ok: false, code: 'UNAUTHORIZED', message: '로그인이 필요합니다. 다시 로그인해 주세요.' });
+
+    if (action === 'logout') return lfJson_(lfLogout_(p.token));
+    if (action === 'getState') return lfJson_(lfGetState_(name, p));
+    if (action === 'changePassword') return lfJson_(lfChangePassword_(name, p));
+    if (action === 'submitAttendance') return lfJson_(lfSubmitAttendance_(name, p));
+    if (action === 'getPhoto') return lfJson_(lfGetPhoto_(p.recordId));
+    if (action === 'voteMemo') return lfJson_(lfVoteMemo_(name, p));
+    if (action === 'cancelRecord') return lfJson_(lfCancelRecord_(name, p));
+    if (action === 'addLeave') return lfJson_(lfAddLeave_(name, p));
+    if (action === 'deleteLeave') return lfJson_(lfDeleteLeave_(name, p));
+    if (action === 'setSubstitute') return lfJson_(lfSetSubstitute_(name, p));
+    if (action === 'clearSubstitute') return lfJson_(lfClearSubstitute_(name, p));
+
+    /* ── 관리자(정승우) 전용 ── */
+    if (action === 'saveSettings') return lfJson_(lfSaveSettings_(name, p));
+    if (action === 'addAssignment') return lfJson_(lfAddAssignment_(name, p));
+    if (action === 'updateAssignment') return lfJson_(lfUpdateAssignment_(name, p));
+    if (action === 'deleteAssignment') return lfJson_(lfDeleteAssignment_(name, p));
+    if (action === 'resetPassword') return lfJson_(lfResetPassword_(name, p));
+    if (action === 'syncGongyong') return lfJson_(lfSyncGongyongAction_(name, p));
+
+    return lfJson_({ ok: false, code: 'UNKNOWN_ACTION', message: '알 수 없는 요청이에요.' });
+  } catch (err) {
+    return lfJson_({ ok: false, code: 'SERVER_ERROR', message: String(err && err.message ? err.message : err) });
+  }
+}
+
+/* ── 공통 helpers ───────────────────────────────────────── */
+function lfJson_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+function lfS_(v) { return (v === null || v === undefined) ? '' : String(v).trim(); }
+function lfPad2_(n) { return (n < 10 ? '0' : '') + n; }
+function lfN_(v) {
+  if (typeof v === 'number') return isFinite(v) ? v : 0;
+  var s = String(v === null || v === undefined ? '' : v).replace(/[, \u00a0원₩]/g, '').replace(/[^0-9.\-]/g, '');
+  var n = Number(s);
+  return isFinite(n) ? n : 0;
+}
+function lfTodayStr_() { return Utilities.formatDate(new Date(), LF_TZ, 'yyyy-MM-dd'); }
+function lfNowStr_() { return Utilities.formatDate(new Date(), LF_TZ, 'yyyy-MM-dd HH:mm:ss'); }
+function lfHM_() { return Utilities.formatDate(new Date(), LF_TZ, 'HH:mm'); }
+function lfFmtDate_(v) {
+  if (v === null || v === undefined || v === '') return '';
+  if (v instanceof Date) {
+    if (isNaN(v.getTime())) return '';
+    return Utilities.formatDate(v, LF_TZ, 'yyyy-MM-dd');
+  }
+  var s = String(v).trim();
+  var m = /^(\d{4})[.\-\/](\d{1,2})[.\-\/](\d{1,2})/.exec(s);
+  if (m) return m[1] + '-' + lfPad2_(Number(m[2])) + '-' + lfPad2_(Number(m[3]));
+  return s;
+}
+function lfIsDate_(s) { return /^\d{4}-\d{2}-\d{2}$/.test(sf_(s)); }
+function sf_(s) { return lfS_(s); }
+function lfIsHM_(s) { return /^([01]\d|2[0-3]):[0-5]\d$/.test(lfS_(s)); }
+function lfHmToMin_(hm) {
+  var m = /^(\d{1,2}):(\d{2})$/.exec(lfS_(hm));
+  if (!m) return 0;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+function lfMinToHM_(min) { return lfPad2_(Math.floor(min / 60)) + ':' + lfPad2_(min % 60); }
+function lfDaysInMonth_(y, m) { return [31, (y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0)) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1]; }
+function lfDow_(y, m, d) { return new Date(Date.UTC(y, m - 1, d)).getUTCDay(); }
+function lfSha256_(s) {
+  var bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(s), Utilities.Charset.UTF_8);
+  var out = '';
+  for (var i = 0; i < bytes.length; i++) {
+    var b = bytes[i] < 0 ? bytes[i] + 256 : bytes[i];
+    out += (b < 16 ? '0' : '') + b.toString(16);
+  }
+  return out;
+}
+function lfNewSalt_() { return (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, ''); }
+function lfNewId_(prefix) { return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
+function lfValidatePw_(pw) {
+  var s = (pw === null || pw === undefined) ? '' : String(pw);
+  if (s.length < 4 || s.length > 20) return '비밀번호는 공백 없이 4~20자로 정해 주세요.';
+  if (/\s/.test(s)) return '비밀번호에는 공백을 넣을 수 없어요.';
+  return '';
+}
+function lfMonthOfDate_(dateStr) { return lfS_(dateStr).slice(0, 7); }
+function lfYymmOfMonth_(month) {
+  var m = /^(\d{4})-(\d{2})$/.exec(lfS_(month));
+  if (!m) return '';
+  return m[1].slice(2, 4) + m[2];
+}
+function lfMonthOfYymm_(yymm) {
+  var y = lfS_(yymm).replace(/[^0-9]/g, '');
+  if (y.length !== 4) return '';
+  return '20' + y.slice(0, 2) + '-' + y.slice(2, 4);
+}
+function lfNormYymm_(v) {
+  var s = lfS_(v).replace(/월/g, '').replace(/[^0-9]/g, '');
+  if (s.length === 4) return s;
+  var m = /^(\d{4})-(\d{2})$/.exec(lfS_(v));
+  if (m) return m[1].slice(2, 4) + m[2];
+  return '';
+}
+function lfAddMonths_(month, delta) {
+  var m = /^(\d{4})-(\d{2})$/.exec(month);
+  var y = Number(m[1]), mo = Number(m[2]) + delta;
+  while (mo < 1) { mo += 12; y -= 1; }
+  while (mo > 12) { mo -= 12; y += 1; }
+  return y + '-' + lfPad2_(mo);
+}
+
+/* ── 시트 접근/초기화 ───────────────────────────────────── */
+function lfGetSs_() {
+  var id = PropertiesService.getScriptProperties().getProperty(LF_PROP_SS);
+  if (!id) throw new Error('아직 초기 세팅 전이에요. 스크립트 편집기에서 setupAll()을 먼저 실행해 주세요.');
+  return SpreadsheetApp.openById(id);
+}
+function lfEnsureTab_(ss, name, headers, hidden) {
+  var sh = ss.getSheetByName(name);
+  if (!sh) sh = ss.insertSheet(name);
+  if (sh.getLastRow() === 0) {
+    sh.getRange(1, 1, 1, headers.length).setValues([headers]);
+    sh.getRange(1, 1, 1, headers.length).setFontWeight('bold').setBackground('#0F3D2E').setFontColor('#FFFFFF');
+    sh.setFrozenRows(1);
+  }
+  if (hidden && !sh.isSheetHidden()) sh.hideSheet();
+  if (!hidden && sh.isSheetHidden()) sh.showSheet();
+  return sh;
+}
+
+/**
+ * 편집기에서 1회 실행: 「지각비 정산 관리」 시트 생성(없으면) + 모든 탭/기본값 초기화.
+ * 이미 있는 데이터는 덮어쓰지 않는다.
+ */
+function setupAll() {
+  var props = PropertiesService.getScriptProperties();
+  var id = props.getProperty(LF_PROP_SS);
+  var ss = null;
+  if (id) { try { ss = SpreadsheetApp.openById(id); } catch (e) { ss = null; } }
+  if (!ss) {
+    ss = SpreadsheetApp.create(LF_SHEET_TITLE);
+    props.setProperty(LF_PROP_SS, ss.getId());
+  }
+  var defs = [
+    { name: LF_TAB.settings, headers: ['코드', '항목', '값', '단위', '설명'] },
+    { name: LF_TAB.assign, headers: ['id', '시작일', '종료일', '담당자', '구분', '메모', '수정자', '수정시각'] },
+    { name: LF_TAB.records, headers: ['id', '날짜', '이름', '방식', '업로드시각', '기준시간', '지각여부', '지각분', '지각비', '메모', '사진파일ID', '상태', '생성시각'] },
+    { name: LF_TAB.leaves, headers: ['id', '날짜', '이름', '종류', '사유', '등록자', '등록시각'] },
+    { name: LF_TAB.votes, headers: ['id', '기록ID', '날짜', '대상자', '평가자', '상태', '시각'] },
+    { name: LF_TAB.summary, headers: ['YYMM', '이름', '지각비', '월차미사용수당', '1인당', '차액', '계산시각'] },
+    { name: LF_TAB.users, headers: ['이름', 'salt', 'hash', 'needsInit', 'role', 'createdAt', 'updatedAt'], hidden: true }
+  ];
+  // 초기 기본 시트(빈 시트)만 정리
+  ss.getSheets().forEach(function (sh) {
+    var nm = sh.getName();
+    var keep = defs.some(function (d) { return d.name === nm; });
+    if (!keep && sh.getLastRow() <= 1 && /^(Sheet\d+|시트\d+|Sheet)$/.test(nm)) ss.deleteSheet(sh);
+  });
+  defs.forEach(function (d) { lfEnsureTab_(ss, d.name, d.headers, !!d.hidden); });
+
+  /* 순서 정리 */
+  var order = [LF_TAB.settings, LF_TAB.assign, LF_TAB.records, LF_TAB.leaves, LF_TAB.votes, LF_TAB.summary, LF_TAB.users];
+  order.forEach(function (nm, i) {
+    var sh = ss.getSheetByName(nm);
+    if (!sh) return;
+    ss.setActiveSheet(sh);
+    ss.moveActiveSheet(i + 1);
+  });
+  ss.setActiveSheet(ss.getSheetByName(LF_TAB.settings));
+
+  /* 설정 기본값 */
+  var st = ss.getSheetByName(LF_TAB.settings);
+  if (st.getLastRow() < 2) {
+    var rows = LF_SETTING_DEFS.map(function (d) { return [d.code, d.label, d.value, d.unit, d.desc]; });
+    st.getRange(2, 1, rows.length, 5).setValues(rows);
+  }
+
+  /* 마감반배정 기본값 */
+  var as = ss.getSheetByName(LF_TAB.assign);
+  if (as.getLastRow() < 2) {
+    var now = lfNowStr_();
+    var arows = LF_DEFAULT_ASSIGN.map(function (a) { return [a.id, a.start, a.end, a.owner, '주간', '', '초기세팅', now]; });
+    as.getRange(2, 1, arows.length, 8).setValues(arows);
+  }
+
+  /* USERS 4명 (needsInit TRUE) */
+  lfEnsureUsers_(ss);
+
+  Logger.log('✅ setupAll 완료');
+  Logger.log('SPREADSHEET_ID=' + ss.getId());
+  Logger.log('URL=' + ss.getUrl());
+  return { id: ss.getId(), url: ss.getUrl() };
+}
+
+/* ── USERS 탭(숨김) / 로그인 ─────────────────────────────── */
+function lfEnsureUsers_(ss) {
+  ss = ss || lfGetSs_();
+  var sh = ss.getSheetByName(LF_TAB.users);
+  if (!sh) {
+    sh = ss.insertSheet(LF_TAB.users);
+    sh.getRange(1, 1, 1, 7).setValues([['이름', 'salt', 'hash', 'needsInit', 'role', 'createdAt', 'updatedAt']]);
+  }
+  var last = sh.getLastRow();
+  var have = {};
+  if (last >= 2) {
+    var names = sh.getRange(2, 1, last - 1, 1).getValues();
+    for (var i = 0; i < names.length; i++) { var nm = lfS_(names[i][0]); if (nm) have[nm] = true; }
+  }
+  var add = [];
+  LF_MEMBERS.forEach(function (n) {
+    if (!have[n]) add.push([n, '', '', 'TRUE', n === LF_ADMIN ? 'admin' : 'member', '', '']);
+  });
+  if (add.length) sh.getRange(sh.getLastRow() + 1, 1, add.length, 7).setValues(add);
+  if (!sh.isSheetHidden()) sh.hideSheet();
+  return sh;
+}
+function lfFindUser_(sh, name) {
+  var last = sh.getLastRow();
+  if (last < 2) return null;
+  var v = sh.getRange(2, 1, last - 1, 7).getValues();
+  for (var i = 0; i < v.length; i++) {
+    if (lfS_(v[i][0]) === name) {
+      var hash = lfS_(v[i][2]);
+      return {
+        row: i + 2, name: name, salt: lfS_(v[i][1]), hash: hash,
+        needsInit: !hash || lfS_(v[i][3]).toUpperCase() === 'TRUE',
+        role: lfS_(v[i][4]) || (name === LF_ADMIN ? 'admin' : 'member'),
+        createdAt: lfS_(v[i][5]), updatedAt: lfS_(v[i][6])
+      };
+    }
+  }
+  return null;
+}
+
+/* ── 세션 토큰 ──────────────────────────────────────────── */
+function lfLoadSessions_() {
+  try {
+    var raw = PropertiesService.getScriptProperties().getProperty(LF_PROP_SESSIONS);
+    var o = raw ? JSON.parse(raw) : {};
+    return (o && typeof o === 'object') ? o : {};
+  } catch (e) { return {}; }
+}
+function lfSaveSessions_(m) {
+  PropertiesService.getScriptProperties().setProperty(LF_PROP_SESSIONS, JSON.stringify(m));
+}
+function lfIssueToken_(name) {
+  var token = lfNewSalt_();
+  var now = Date.now();
+  var exp = now + LF_SESSION_TTL_MS;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    var sess = lfLoadSessions_();
+    var kept = {};
+    Object.keys(sess).forEach(function (k) {
+      var s = sess[k];
+      if (s && s.exp && s.exp > now) kept[k] = s;
+    });
+    var keys = Object.keys(kept).sort(function (a, b) { return (kept[b].at || 0) - (kept[a].at || 0); }).slice(0, 39);
+    var trimmed = {};
+    keys.forEach(function (k) { trimmed[k] = kept[k]; });
+    trimmed[lfSha256_(token)] = { n: name, at: now, exp: exp };
+    lfSaveSessions_(trimmed);
+  } finally {
+    lock.releaseLock();
+  }
+  return { token: token, exp: exp };
+}
+function lfVerifyToken_(token) {
+  var t = lfS_(token);
+  if (!t) return null;
+  var key = lfSha256_(t);
+  var sess = lfLoadSessions_();
+  var s = sess[key];
+  if (!s) return null;
+  var now = Date.now();
+  if (!s.exp || s.exp < now) {
+    try {
+      var lock = LockService.getScriptLock();
+      lock.waitLock(10000);
+      var s2 = lfLoadSessions_();
+      if (s2[key]) { delete s2[key]; lfSaveSessions_(s2); }
+      lock.releaseLock();
+    } catch (e) {}
+    return null;
+  }
+  if (s.exp - now < LF_SESSION_TTL_MS - 24 * 3600 * 1000) {
+    try {
+      var lock2 = LockService.getScriptLock();
+      lock2.waitLock(10000);
+      var s3 = lfLoadSessions_();
+      if (s3[key]) { s3[key].exp = now + LF_SESSION_TTL_MS; lfSaveSessions_(s3); }
+      lock2.releaseLock();
+    } catch (e2) {}
+  }
+  return s.n;
+}
+function lfDropToken_(token) {
+  var key = lfSha256_(lfS_(token));
+  var sess = lfLoadSessions_();
+  if (sess[key]) { delete sess[key]; lfSaveSessions_(sess); }
+}
+function lfDropUserSessions_(name) {
+  var sess = lfLoadSessions_();
+  var changed = false;
+  Object.keys(sess).forEach(function (k) { if (sess[k] && sess[k].n === name) { delete sess[k]; changed = true; } });
+  if (changed) lfSaveSessions_(sess);
+}
+
+function lfCheckName_(p) {
+  var name = lfS_(p.name);
+  if (LF_MEMBERS.indexOf(name) < 0) return { ok: false, code: 'NOT_MEMBER', message: '4명(정승우·이민기·백두현·최준수)만 사용할 수 있어요.' };
+  var ss = lfGetSs_();
+  var sh = lfEnsureUsers_(ss);
+  var a = lfFindUser_(sh, name);
+  if (!a) return { ok: false, code: 'NOT_MEMBER', message: '명단에 없어요.' };
+  return { ok: true, name: name, needsInit: a.needsInit, isAdmin: name === LF_ADMIN };
+}
+
+function lfInit_(p) {
+  var name = lfS_(p.name);
+  if (LF_MEMBERS.indexOf(name) < 0) return { ok: false, code: 'NOT_MEMBER', message: '4명만 사용할 수 있어요.' };
+  var pw = (p.password === null || p.password === undefined) ? '' : String(p.password);
+  var err = lfValidatePw_(pw);
+  if (err) return { ok: false, code: 'WEAK_PASSWORD', message: err };
+  var ss = lfGetSs_();
+  var sh = lfEnsureUsers_(ss);
+  var a = lfFindUser_(sh, name);
+  if (!a) return { ok: false, code: 'NOT_MEMBER', message: '명단에 없어요.' };
+  if (!a.needsInit) return { ok: false, code: 'ALREADY_INIT', message: '이미 비밀번호가 설정되어 있어요. 로그인해 주세요.' };
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    var a2 = lfFindUser_(sh, name);
+    if (!a2 || !a2.needsInit) return { ok: false, code: 'ALREADY_INIT', message: '이미 비밀번호가 설정되어 있어요. 로그인해 주세요.' };
+    var salt = lfNewSalt_();
+    var hash = lfSha256_(salt + ':' + pw);
+    var now = lfNowStr_();
+    sh.getRange(a2.row, 1, 1, 7).setValues([[name, salt, hash, 'FALSE', name === LF_ADMIN ? 'admin' : 'member', now, now]]);
+  } finally {
+    lock.releaseLock();
+  }
+  var tk = lfIssueToken_(name);
+  return { ok: true, name: name, token: tk.token, expiresAt: tk.exp, initialized: true, isAdmin: name === LF_ADMIN };
+}
+
+function lfLogin_(p) {
+  var name = lfS_(p.name);
+  if (LF_MEMBERS.indexOf(name) < 0) return { ok: false, code: 'NOT_MEMBER', message: '4명만 사용할 수 있어요.' };
+  var pw = (p.password === null || p.password === undefined) ? '' : String(p.password);
+  var ss = lfGetSs_();
+  var sh = lfEnsureUsers_(ss);
+  var a = lfFindUser_(sh, name);
+  if (!a) return { ok: false, code: 'NOT_MEMBER', message: '명단에 없어요.' };
+  if (a.needsInit) return { ok: false, code: 'NEEDS_INIT', message: '아직 비밀번호가 없어요. 처음 로그인이니 본인 비밀번호를 먼저 설정해 주세요.' };
+  if (!pw) return { ok: false, code: 'WRONG_PASSWORD', message: '비밀번호를 입력해 주세요.' };
+  if (lfSha256_(a.salt + ':' + pw) !== a.hash) return { ok: false, code: 'WRONG_PASSWORD', message: '비밀번호가 맞지 않아요.' };
+  var tk = lfIssueToken_(name);
+  return { ok: true, name: name, token: tk.token, expiresAt: tk.exp, isAdmin: name === LF_ADMIN };
+}
+
+function lfLogout_(token) {
+  lfDropToken_(token);
+  return { ok: true };
+}
+
+function lfChangePassword_(name, p) {
+  var cur = (p.current === null || p.current === undefined) ? '' : String(p.current);
+  var next = (p.next === null || p.next === undefined) ? '' : String(p.next);
+  var err = lfValidatePw_(next);
+  if (err) return { ok: false, code: 'WEAK_PASSWORD', message: err };
+  var sh = lfEnsureUsers_(lfGetSs_());
+  var a = lfFindUser_(sh, name);
+  if (!a || a.needsInit) return { ok: false, code: 'NEEDS_INIT', message: '비밀번호가 아직 설정되지 않았어요.' };
+  if (lfSha256_(a.salt + ':' + cur) !== a.hash) return { ok: false, code: 'WRONG_PASSWORD', message: '현재 비밀번호가 맞지 않아요.' };
+  var salt = lfNewSalt_();
+  var hash = lfSha256_(salt + ':' + next);
+  sh.getRange(a.row, 1, 1, 7).setValues([[name, salt, hash, 'FALSE', name === LF_ADMIN ? 'admin' : 'member', a.createdAt || lfNowStr_(), lfNowStr_()]]);
+  return { ok: true };
+}
+
+function lfResetPassword_(name, p) {
+  if (name !== LF_ADMIN) return { ok: false, code: 'FORBIDDEN', message: '정승우님만 다른 멤버 비밀번호를 초기화할 수 있어요.' };
+  var target = lfS_(p.target);
+  if (LF_MEMBERS.indexOf(target) < 0) return { ok: false, code: 'NOT_MEMBER', message: '명단에 없어요.' };
+  if (target === LF_ADMIN) return { ok: false, code: 'FORBIDDEN', message: '본인 비밀번호는 [내 비밀번호 변경]을 이용해 주세요.' };
+  var sh = lfEnsureUsers_(lfGetSs_());
+  var a = lfFindUser_(sh, target);
+  if (!a) return { ok: false, code: 'NOT_MEMBER', message: '명단에 없어요.' };
+  sh.getRange(a.row, 1, 1, 7).setValues([[target, '', '', 'TRUE', 'member', '', lfNowStr_()]]);
+  lfDropUserSessions_(target);
+  return { ok: true, target: target, needsInit: true };
+}
+
+/* ── 시트 읽기 ──────────────────────────────────────────── */
+function lfReadTable_(sh) {
+  var last = sh.getLastRow();
+  if (last < 2) return [];
+  var width = Math.max(sh.getLastColumn(), 1);
+  var v = sh.getRange(2, 1, last - 1, width).getValues();
+  return v;
+}
+
+function lfReadSettings_(ss) {
+  var sh = ss.getSheetByName(LF_TAB.settings);
+  var out = {};
+  var list = [];
+  var rows = lfReadTable_(sh);
+  rows.forEach(function (r) {
+    var code = lfS_(r[0]);
+    if (!code) return;
+    var o = { code: code, label: lfS_(r[1]), value: lfS_(r[2]), unit: lfS_(r[3]), desc: lfS_(r[4]) };
+    out[code] = o.value;
+    list.push(o);
+  });
+  // 빠진 기본 항목 보정
+  LF_SETTING_DEFS.forEach(function (d) {
+    if (!(d.code in out)) out[d.code] = d.value;
+  });
+  return { map: out, list: list };
+}
+
+function lfSettingsObj_(map) {
+  return {
+    generalTime: lfIsHM_(map.generalTime) ? map.generalTime : '10:00',
+    closingTime: lfIsHM_(map.closingTime) ? map.closingTime : '14:00',
+    lateFeePerCase: lfN_(map.lateFeePerCase),
+    lateFeePerMin: lfN_(map.lateFeePerMin),
+    monthlyLeaveAllowance: lfN_(map.monthlyLeaveAllowance),
+    monthlyLeaveLimit: Math.max(1, Math.round(lfN_(map.monthlyLeaveLimit) || 1)),
+    halfLeaveLimit: Math.max(1, Math.round(lfN_(map.halfLeaveLimit) || 2))
+  };
+}
+
+function lfReadAssignments_(ss) {
+  var sh = ss.getSheetByName(LF_TAB.assign);
+  var rows = lfReadTable_(sh);
+  var out = [];
+  rows.forEach(function (r, i) {
+    var id = lfS_(r[0]);
+    if (!id) return;
+    out.push({
+      id: id, start: lfFmtDate_(r[1]), end: lfFmtDate_(r[2]), owner: lfS_(r[3]),
+      type: lfS_(r[4]) || '주간', note: lfS_(r[5]), by: lfS_(r[6]), at: lfS_(r[7]), row: i + 2
+    });
+  });
+  return out;
+}
+
+function lfReadRecords_(ss) {
+  var sh = ss.getSheetByName(LF_TAB.records);
+  var rows = lfReadTable_(sh);
+  var out = [];
+  rows.forEach(function (r, i) {
+    var id = lfS_(r[0]);
+    if (!id) return;
+    out.push({
+      id: id, date: lfFmtDate_(r[1]), name: lfS_(r[2]), kind: lfS_(r[3]),
+      time: lfS_(r[4]), baseTime: lfS_(r[5]), lateFlag: lfS_(r[6]),
+      lateMin: lfN_(r[7]), fee: lfN_(r[8]), memo: lfS_(r[9]),
+      photoId: lfS_(r[10]), status: lfS_(r[11]) || '유효', created: lfS_(r[12]), row: i + 2
+    });
+  });
+  return out;
+}
+
+function lfReadLeaves_(ss) {
+  var sh = ss.getSheetByName(LF_TAB.leaves);
+  var rows = lfReadTable_(sh);
+  var out = [];
+  rows.forEach(function (r, i) {
+    var id = lfS_(r[0]);
+    if (!id) return;
+    out.push({ id: id, date: lfFmtDate_(r[1]), name: lfS_(r[2]), type: lfS_(r[3]), reason: lfS_(r[4]), by: lfS_(r[5]), at: lfS_(r[6]), row: i + 2 });
+  });
+  return out;
+}
+
+function lfReadVotes_(ss) {
+  var sh = ss.getSheetByName(LF_TAB.votes);
+  var rows = lfReadTable_(sh);
+  var out = [];
+  rows.forEach(function (r, i) {
+    var id = lfS_(r[0]);
+    if (!id) return;
+    out.push({ id: id, recordId: lfS_(r[1]), date: lfFmtDate_(r[2]), target: lfS_(r[3]), evaluator: lfS_(r[4]), state: lfS_(r[5]) || '대기', at: lfS_(r[6]), row: i + 2 });
+  });
+  return out;
+}
+
+/* ── 계산: 하루 배치 / 달력 ─────────────────────────────── */
+function lfWeekAssignFor_(assignments, dateStr) {
+  var hit = null;
+  assignments.forEach(function (a) {
+    if (a.type === '주간' && a.start && a.end && a.start <= dateStr && dateStr <= a.end) {
+      if (!hit || a.start > hit.start) hit = a;
+    }
+  });
+  return hit;
+}
+function lfSubAssignFor_(assignments, dateStr) {
+  var hit = null;
+  assignments.forEach(function (a) {
+    if (a.type === '대체' && a.start && a.end && a.start <= dateStr && dateStr <= a.end) hit = a;
+  });
+  return hit;
+}
+function lfDayPlan_(dateStr, assignments, leaves, members) {
+  var week = lfWeekAssignFor_(assignments, dateStr);
+  var sub = lfSubAssignFor_(assignments, dateStr);
+  var off = leaves.filter(function (l) { return l.date === dateStr; });
+  var offNames = {};
+  off.forEach(function (l) { offNames[l.name] = l.type; });
+  var base = week ? week.owner : '';
+  var closing = '';
+  var closingPending = false;
+  var replaced = false;
+  if (base) {
+    if (!offNames[base]) {
+      closing = base;
+    } else if (sub && sub.owner && sub.owner !== base && !offNames[sub.owner]) {
+      closing = sub.owner;
+      replaced = true;
+    } else {
+      closingPending = true;
+    }
+  } else if (sub && sub.owner && !offNames[sub.owner]) {
+    closing = sub.owner;
+    replaced = true;
+  }
+  var general = members.filter(function (n) { return n !== closing && !offNames[n]; });
+  var changed = off.length > 0 || !!sub;
+  return {
+    date: dateStr,
+    base: base,
+    closing: closing,
+    closingPending: closingPending,
+    closingSub: replaced ? closing : '',
+    general: general,
+    off: off.map(function (l) { return { name: l.name, type: l.type, id: l.id }; }),
+    changed: changed
+  };
+}
+
+function lfBuildCalendar_(month, assignments, leaves, members) {
+  var m = /^(\d{4})-(\d{2})$/.exec(month);
+  var y = Number(m[1]), mo = Number(m[2]);
+  var days = lfDaysInMonth_(y, mo);
+  var out = [];
+  for (var d = 1; d <= days; d++) {
+    var ds = month + '-' + lfPad2_(d);
+    var plan = lfDayPlan_(ds, assignments, leaves, members);
+    plan.day = d;
+    plan.dow = lfDow_(y, mo, d);
+    out.push(plan);
+  }
+  return out;
+}
+
+/* ── 계산: 월별 정산 ────────────────────────────────────── */
+function lfEffectiveRecord_(r, votesByRec) {
+  var res = {
+    fee: r.fee || 0,
+    status: (r.lateFlag === '지각' ? '지각' : '정상'),
+    inCount: 0, outCount: 0, pendingCount: 0,
+    votes: []
+  };
+  if (r.status !== '유효') { res.status = '취소'; res.fee = 0; return res; }
+  if (r.kind === '메모') {
+    var vs = votesByRec[r.id] || [];
+    vs.forEach(function (v) {
+      res.votes.push({ evaluator: v.evaluator, state: v.state, at: v.at });
+      if (v.state === '인정') res.inCount++;
+      else if (v.state === '반려') res.outCount++;
+      else res.pendingCount++;
+    });
+    if (res.inCount >= 2) { res.fee = 0; res.status = '인정(면제)'; }
+    else if (res.outCount >= 2) { res.fee = r.fee || 0; res.status = (r.lateFlag === '지각' ? '반려(지각)' : '반려'); }
+    else { res.fee = r.fee || 0; res.status = (r.lateFlag === '지각' ? '대기(지각)' : '대기'); }
+  }
+  return res;
+}
+
+function lfComputeSummary_(month, settings, records, votes, leaves, members) {
+  var votesByRec = {};
+  votes.forEach(function (v) { (votesByRec[v.recordId] = votesByRec[v.recordId] || []).push(v); });
+  var per = {};
+  members.forEach(function (n) { per[n] = { name: n, fee: 0, leaveFeeRaw: 0, monthlyLeaveUsed: 0, halfLeaveUsed: 0, records: [] }; });
+
+  records.forEach(function (r) {
+    if (r.date.slice(0, 7) !== month) return;
+    if (!per[r.name]) return;
+    var eff = lfEffectiveRecord_(r, votesByRec);
+    if (r.status === '유효') per[r.name].fee += eff.fee;
+  });
+  leaves.forEach(function (l) {
+    if (l.date.slice(0, 7) !== month) return;
+    if (!per[l.name]) return;
+    if (l.type === '월차') per[l.name].monthlyLeaveUsed++;
+    else if (l.type === '반차') per[l.name].halfLeaveUsed++;
+  });
+
+  var totalFee = 0, totalAllowance = 0;
+  members.forEach(function (n) {
+    var p = per[n];
+    var factor = Math.max(0, 1 - (p.monthlyLeaveUsed / settings.monthlyLeaveLimit) - (p.halfLeaveUsed / settings.halfLeaveLimit));
+    p.allowance = Math.round(settings.monthlyLeaveAllowance * factor);
+    totalFee += p.fee;
+    totalAllowance += p.allowance;
+  });
+  var pool = totalFee - totalAllowance;
+  var perPerson = Math.round(pool / members.length);
+  var rows = [];
+  var sumDiff = 0;
+  members.forEach(function (n) {
+    var p = per[n];
+    var diff = Math.round(perPerson - p.fee + p.allowance);
+    sumDiff += diff;
+    rows.push({ name: n, fee: p.fee, allowance: p.allowance, monthlyLeaveUsed: p.monthlyLeaveUsed, halfLeaveUsed: p.halfLeaveUsed, perPerson: perPerson, diff: diff });
+  });
+  // 반올림 잔차 보정(합계 0)
+  if (sumDiff !== 0 && rows.length) {
+    var idx = 0;
+    for (var i = 1; i < rows.length; i++) if (Math.abs(rows[i].diff) > Math.abs(rows[idx].diff)) idx = i;
+    rows[idx].diff -= sumDiff;
+  }
+  return { month: month, yymm: lfYymmOfMonth_(month), rows: rows, totalFee: totalFee, totalAllowance: totalAllowance, pool: pool, perPerson: perPerson };
+}
+
+function lfRebuildMonthlySummary_(month) {
+  var ss = lfGetSs_();
+  var settings = lfSettingsObj_(lfReadSettings_(ss).map);
+  var records = lfReadRecords_(ss);
+  var votes = lfReadVotes_(ss);
+  var leaves = lfReadLeaves_(ss);
+  var sum = lfComputeSummary_(month, settings, records, votes, leaves, LF_MEMBERS);
+  var sh = ss.getSheetByName(LF_TAB.summary);
+  var yymm = sum.yymm;
+  var rows = lfReadTable_(sh);
+  var keep = [];
+  rows.forEach(function (r) { if (lfS_(r[0]) !== yymm) keep.push(r); });
+  var now = lfNowStr_();
+  sum.rows.forEach(function (x) {
+    keep.push([yymm, x.name, x.fee, x.allowance, x.perPerson, x.diff, now]);
+  });
+  keep.push([yymm, '합계', sum.totalFee, sum.totalAllowance, sum.perPerson, 0, now]);
+  // 다시 쓰기
+  if (sh.getLastRow() >= 2) sh.getRange(2, 1, sh.getLastRow() - 1, 7).clearContent();
+  if (keep.length) sh.getRange(2, 1, keep.length, 7).setValues(keep);
+  return sum;
+}
+
+/* ── getState ───────────────────────────────────────────── */
+function lfGetState_(name, p) {
+  var ss = lfGetSs_();
+  var month = lfS_(p.month);
+  if (!/^\d{4}-\d{2}$/.test(month)) month = lfTodayStr_().slice(0, 7);
+  var today = lfTodayStr_();
+  var settingsPack = lfReadSettings_(ss);
+  var settings = lfSettingsObj_(settingsPack.map);
+  var assignments = lfReadAssignments_(ss);
+  var allRecords = lfReadRecords_(ss);
+  var allVotes = lfReadVotes_(ss);
+  var allLeaves = lfReadLeaves_(ss);
+
+  var monthRecords = allRecords.filter(function (r) { return r.date.slice(0, 7) === month; });
+  var monthLeaves = allLeaves.filter(function (l) { return l.date.slice(0, 7) === month; });
+  var ids = {};
+  monthRecords.forEach(function (r) { ids[r.id] = true; });
+  var monthVotes = allVotes.filter(function (v) { return ids[v.recordId] || v.date.slice(0, 7) === month; });
+
+  var votesByRec = {};
+  allVotes.forEach(function (v) { (votesByRec[v.recordId] = votesByRec[v.recordId] || []).push(v); });
+
+  var recordsOut = monthRecords.map(function (r) {
+    var eff = lfEffectiveRecord_(r, votesByRec);
+    var myVote = '';
+    if (r.kind === '메모') {
+      eff.votes.forEach(function (v) { if (v.evaluator === name) myVote = v.state; });
+    }
+    return {
+      id: r.id, date: r.date, name: r.name, kind: r.kind, time: r.time, baseTime: r.baseTime,
+      lateFlag: r.lateFlag, lateMin: r.lateMin, fee: r.fee, memo: r.memo,
+      hasPhoto: !!r.photoId, photoId: r.photoId, photo: r.photo,
+      status: r.status, created: r.created,
+      eff: { fee: eff.fee, status: eff.status, inCount: eff.inCount, outCount: eff.outCount, pendingCount: eff.pendingCount },
+      votes: eff.votes, myVote: myVote
+    };
+  });
+  recordsOut.sort(function (a, b) { return (a.date + a.time) < (b.date + b.time) ? 1 : -1; });
+
+  var summary = lfComputeSummary_(month, settings, allRecords, allVotes, allLeaves, LF_MEMBERS);
+  // 이번 달 기록별 상태 매핑용
+  summary = {
+    month: summary.month, yymm: summary.yymm, rows: summary.rows, totalFee: summary.totalFee,
+    totalAllowance: summary.totalAllowance, pool: summary.pool, perPerson: summary.perPerson
+  };
+
+  var allTime = {};
+  LF_MEMBERS.forEach(function (n) { allTime[n] = 0; });
+  allRecords.forEach(function (r) {
+    if (r.status !== '유효') return;
+    if (!(r.name in allTime)) return;
+    var eff = lfEffectiveRecord_(r, votesByRec);
+    allTime[r.name] += eff.fee;
+  });
+
+  var calendar = lfBuildCalendar_(month, assignments, monthLeaves, LF_MEMBERS);
+
+  var week = lfWeekAssignFor_(assignments, today);
+  var curWeek = week ? { start: week.start, end: week.end, owner: week.owner } : null;
+
+  var lastSync = null;
+  try { lastSync = JSON.parse(PropertiesService.getScriptProperties().getProperty(LF_PROP_LASTSYNC) || 'null'); } catch (e) {}
+
+  var adminUsers = null;
+  if (name === LF_ADMIN) {
+    try {
+      var ush = lfEnsureUsers_(ss);
+      adminUsers = LF_MEMBERS.map(function (n) {
+        var u = lfFindUser_(ush, n);
+        return { name: n, needsInit: u ? u.needsInit : true };
+      });
+    } catch (e2) { adminUsers = null; }
+  }
+
+  return {
+    ok: true,
+    apiVersion: LF_API_VERSION,
+    today: today, now: lfNowStr_(),
+    user: { name: name, isAdmin: name === LF_ADMIN, short: LF_SHORT[name] || '' },
+    members: LF_MEMBERS.map(function (n) { return { name: n, short: LF_SHORT[n], isAdmin: n === LF_ADMIN }; }),
+    month: month, prevMonth: lfAddMonths_(month, -1), nextMonth: lfAddMonths_(month, 1),
+    monthLabel: month.slice(0, 4) + '년 ' + Number(month.slice(5, 7)) + '월',
+    settings: settings, settingsList: settingsPack.list,
+    assignments: assignments.map(function (a) { return { id: a.id, start: a.start, end: a.end, owner: a.owner, type: a.type, note: a.note, by: a.by, at: a.at }; }),
+    leaves: monthLeaves.map(function (l) { return { id: l.id, date: l.date, name: l.name, type: l.type, reason: l.reason, by: l.by, at: l.at }; }),
+    calendar: calendar,
+    records: recordsOut,
+    summary: summary,
+    allTime: allTime,
+    currentWeek: curWeek,
+    lastSync: lastSync,
+    users: adminUsers
+  };
+}
+
+/* ── 출근 인증 ──────────────────────────────────────────── */
+function lfSubmitAttendance_(name, p) {
+  var kind = lfS_(p.kind) === '메모' || lfS_(p.kind) === 'memo' ? '메모' : '사진';
+  var now = new Date();
+  var dateStr = Utilities.formatDate(now, LF_TZ, 'yyyy-MM-dd');
+  var hhmm = Utilities.formatDate(now, LF_TZ, 'HH:mm');
+  var timeStr = Utilities.formatDate(now, LF_TZ, 'HH:mm:ss');
+  var nowStr = Utilities.formatDate(now, LF_TZ, 'yyyy-MM-dd HH:mm:ss');
+
+  var ss = lfGetSs_();
+  var settings = lfSettingsObj_(lfReadSettings_(ss).map);
+  var assignments = lfReadAssignments_(ss);
+  var leaves = lfReadLeaves_(ss);
+  var plan = lfDayPlan_(dateStr, assignments, leaves, LF_MEMBERS);
+  var isClosing = plan.closing === name;
+  var baseTime = isClosing ? settings.closingTime : settings.generalTime;
+  var baseMin = lfHmToMin_(baseTime);
+  var nowMin = lfHmToMin_(hhmm);
+  var lateMin = Math.max(0, nowMin - baseMin);
+  var lateFlag = lateMin > 0 ? '지각' : '정상';
+  var fee = lateMin > 0 ? Math.round(settings.lateFeePerCase + settings.lateFeePerMin * lateMin) : 0;
+
+  var memo = lfS_(p.memo);
+  if (kind === '메모' && !memo) return { ok: false, code: 'MEMO_REQUIRED', message: '메모 사유를 적어 주세요.' };
+  if (memo.length > 300) memo = memo.slice(0, 300);
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  var photoId = '';
+  var recId = lfNewId_('R');
+  try {
+    var existing = lfReadRecords_(ss).filter(function (r) { return r.name === name && r.date === dateStr && r.status === '유효'; });
+    if (existing.length) {
+      return { ok: false, code: 'ALREADY_TODAY', message: '오늘은 이미 출근 인증이 있어요 (' + existing[0].kind + ' ' + existing[0].time + '). 바꾸려면 먼저 취소해 주세요.' };
+    }
+    if (kind === '사진') {
+      var b64 = lfS_(p.imageBase64);
+      if (!b64) return { ok: false, code: 'PHOTO_REQUIRED', message: '사진을 먼저 골라 주세요.' };
+      b64 = b64.replace(/^data:[^;]+;base64,/, '');
+      var mime = lfS_(p.mime) || 'image/jpeg';
+      var bytesLen = Math.floor(b64.length * 3 / 4);
+      if (bytesLen > LF_MAX_PHOTO_BYTES) return { ok: false, code: 'PHOTO_TOO_LARGE', message: '사진이 너무 커요(6MB 초과). 다시 골라 주세요.' };
+      try {
+        photoId = lfSavePhoto_(name, dateStr, hhmm, b64, mime);
+      } catch (e) {
+        return { ok: false, code: 'UPLOAD_FAILED', message: '사진 저장에 실패했어요: ' + String(e && e.message ? e.message : e) };
+      }
+    }
+    var sh = ss.getSheetByName(LF_TAB.records);
+    sh.getRange(sh.getLastRow() + 1, 1, 1, 13).setValues([[
+      recId, dateStr, name, kind, timeStr, baseTime, lateFlag, lateMin, fee, memo, photoId, '유효', nowStr
+    ]]);
+
+    if (kind === '메모') {
+      var vsh = ss.getSheetByName(LF_TAB.votes);
+      var vrows = LF_MEMBERS.filter(function (n) { return n !== name; }).map(function (n) {
+        return [lfNewId_('V'), recId, dateStr, name, n, '대기', ''];
+      });
+      vsh.getRange(vsh.getLastRow() + 1, 1, vrows.length, 7).setValues(vrows);
+    }
+  } finally {
+    lock.releaseLock();
+  }
+
+  try { lfRebuildMonthlySummary_(dateStr.slice(0, 7)); } catch (e) {}
+
+  return {
+    ok: true, record: {
+      id: recId, date: dateStr, name: name, kind: kind, time: timeStr, baseTime: baseTime,
+      lateFlag: lateFlag, lateMin: lateMin, fee: fee, memo: memo, hasPhoto: !!photoId, photoId: photoId,
+      status: '유효', created: nowStr
+    },
+    month: dateStr.slice(0, 7)
+  };
+}
+
+function lfSavePhoto_(name, dateStr, hhmm, b64, mime) {
+  var props = PropertiesService.getScriptProperties();
+  var fid = props.getProperty(LF_PROP_PHOTO);
+  var folder = null;
+  if (fid) { try { folder = DriveApp.getFolderById(fid); } catch (e) { folder = null; } }
+  if (!folder) {
+    var it = DriveApp.getFoldersByName(LF_PHOTO_FOLDER_NAME);
+    folder = it.hasNext() ? it.next() : DriveApp.createFolder(LF_PHOTO_FOLDER_NAME);
+    props.setProperty(LF_PROP_PHOTO, folder.getId());
+  }
+  var bytes = Utilities.base64Decode(b64);
+  var blob = Utilities.newBlob(bytes, mime || 'image/jpeg', dateStr + '_' + name + '_' + hhmm.replace(':', '') + '.jpg');
+  var file = folder.createFile(blob);
+  return file.getId();
+}
+
+function lfGetPhoto_(recordId) {
+  var ss = lfGetSs_();
+  var rec = null;
+  lfReadRecords_(ss).forEach(function (r) { if (r.id === lfS_(recordId)) rec = r; });
+  if (!rec) return { ok: false, code: 'NOT_FOUND', message: '기록을 찾을 수 없어요.' };
+  if (!rec.photoId) return { ok: false, code: 'NO_PHOTO', message: '사진이 없는 기록이에요.' };
+  try {
+    var f = DriveApp.getFileById(rec.photoId);
+    var blob = f.getBlob();
+    return { ok: true, mime: blob.getContentType() || 'image/jpeg', b64: Utilities.base64Encode(blob.getBytes()), name: f.getName() };
+  } catch (e) {
+    return { ok: false, code: 'PHOTO_MISSING', message: '드라이브에서 사진을 찾을 수 없어요.' };
+  }
+}
+
+/* ── 메모 인정 / 반려 ───────────────────────────────────── */
+function lfVoteMemo_(name, p) {
+  var recordId = lfS_(p.recordId);
+  var vote = lfS_(p.vote);
+  if (vote !== '인정' && vote !== '반려') return { ok: false, code: 'BAD_VOTE', message: '인정 또는 반려만 누를 수 있어요.' };
+  var ss = lfGetSs_();
+  var rec = null;
+  lfReadRecords_(ss).forEach(function (r) { if (r.id === recordId) rec = r; });
+  if (!rec) return { ok: false, code: 'NOT_FOUND', message: '기록을 찾을 수 없어요.' };
+  if (rec.kind !== '메모') return { ok: false, code: 'NOT_MEMO', message: '메모 인증 기록만 투표할 수 있어요.' };
+  if (rec.name === name) return { ok: false, code: 'SELF_VOTE', message: '본인 메모에는 인정/반려를 누를 수 없어요.' };
+  if (rec.status !== '유효') return { ok: false, code: 'CANCELED', message: '취소된 기록이에요.' };
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    var vsh = ss.getSheetByName(LF_TAB.votes);
+    var rows = lfReadTable_(vsh);
+    var found = -1;
+    rows.forEach(function (r, i) { if (lfS_(r[1]) === recordId && lfS_(r[4]) === name) found = i + 2; });
+    var nowStr = lfNowStr_();
+    if (found < 0) {
+      vsh.getRange(vsh.getLastRow() + 1, 1, 1, 7).setValues([[lfNewId_('V'), recordId, rec.date, rec.name, name, vote, nowStr]]);
+    } else {
+      vsh.getRange(found, 6, 1, 2).setValues([[vote, nowStr]]);
+    }
+  } finally {
+    lock.releaseLock();
+  }
+  try { lfRebuildMonthlySummary_(rec.date.slice(0, 7)); } catch (e) {}
+
+  var votes = lfReadVotes_(ss).filter(function (v) { return v.recordId === recordId; })
+    .map(function (v) { return { evaluator: v.evaluator, state: v.state, at: v.at }; });
+  return { ok: true, recordId: recordId, votes: votes };
+}
+
+function lfCancelRecord_(name, p) {
+  var id = lfS_(p.id);
+  var ss = lfGetSs_();
+  var rec = null;
+  lfReadRecords_(ss).forEach(function (r) { if (r.id === id) rec = r; });
+  if (!rec) return { ok: false, code: 'NOT_FOUND', message: '기록을 찾을 수 없어요.' };
+  if (rec.name !== name && name !== LF_ADMIN) return { ok: false, code: 'FORBIDDEN', message: '본인 기록만 취소할 수 있어요.' };
+  if (rec.status === '취소') return { ok: true, already: true };
+  var sh = ss.getSheetByName(LF_TAB.records);
+  sh.getRange(rec.row, 12).setValue('취소');
+  try { lfRebuildMonthlySummary_(rec.date.slice(0, 7)); } catch (e) {}
+  return { ok: true, id: id };
+}
+
+/* ── 휴무·월차·반차 ─────────────────────────────────────── */
+function lfAddLeave_(name, p) {
+  var date = lfFmtDate_(p.date);
+  var type = lfS_(p.type);
+  var reason = lfS_(p.reason).slice(0, 200);
+  if (!lfIsDate_(date)) return { ok: false, code: 'BAD_DATE', message: '날짜를 올바르게 골라 주세요.' };
+  if (['휴무', '월차', '반차'].indexOf(type) < 0) return { ok: false, code: 'BAD_TYPE', message: '종류는 휴무·월차·반차 중에 골라 주세요.' };
+
+  var ss = lfGetSs_();
+  var month = date.slice(0, 7);
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    var leaves = lfReadLeaves_(ss);
+    var dup = leaves.filter(function (l) { return l.name === name && l.date === date; });
+    if (dup.length) return { ok: false, code: 'DUPLICATE', message: date + '에 이미 ' + dup[0].type + '가 등록되어 있어요.' };
+    if (type === '월차' || type === '반차') {
+      var settings = lfSettingsObj_(lfReadSettings_(ss).map);
+      var mLeaves = leaves.filter(function (l) { return l.name === name && l.date.slice(0, 7) === month; });
+      var mL = mLeaves.filter(function (l) { return l.type === '월차'; }).length;
+      var hL = mLeaves.filter(function (l) { return l.type === '반차'; }).length;
+      if (type === '월차' && mL >= settings.monthlyLeaveLimit) {
+        return { ok: false, code: 'QUOTA', message: '이번 달 월차는 ' + settings.monthlyLeaveLimit + '회까지예요. 남은 건 반차로 등록해 주세요.' };
+      }
+      if (type === '반차') {
+        if (mL >= settings.monthlyLeaveLimit) return { ok: false, code: 'QUOTA', message: '월차를 쓴 달에는 반차(' + settings.halfLeaveLimit + '회)를 쓸 수 없어요.' };
+        if (hL >= settings.halfLeaveLimit) return { ok: false, code: 'QUOTA', message: '이번 달 반차는 ' + settings.halfLeaveLimit + '회까지예요.' };
+      }
+    }
+    var sh = ss.getSheetByName(LF_TAB.leaves);
+    var id = lfNewId_('L');
+    sh.getRange(sh.getLastRow() + 1, 1, 1, 7).setValues([[id, date, name, type, reason, name, lfNowStr_()]]);
+  } finally {
+    lock.releaseLock();
+  }
+  try { lfRebuildMonthlySummary_(month); } catch (e) {}
+  return { ok: true, id: id, date: date, type: type };
+}
+
+function lfDeleteLeave_(name, p) {
+  var id = lfS_(p.id);
+  var ss = lfGetSs_();
+  var leaf = null;
+  lfReadLeaves_(ss).forEach(function (l) { if (l.id === id) leaf = l; });
+  if (!leaf) return { ok: false, code: 'NOT_FOUND', message: '등록된 휴무·월차를 찾을 수 없어요.' };
+  if (leaf.name !== name && name !== LF_ADMIN) return { ok: false, code: 'FORBIDDEN', message: '본인이 등록한 것만 삭제할 수 있어요.' };
+  var sh = ss.getSheetByName(LF_TAB.leaves);
+  sh.deleteRow(leaf.row);
+  try { lfRebuildMonthlySummary_(leaf.date.slice(0, 7)); } catch (e) {}
+  return { ok: true, id: id };
+}
+
+/* ── 대체 마감 지정 ─────────────────────────────────────── */
+function lfSetSubstitute_(name, p) {
+  var date = lfFmtDate_(p.date);
+  var sub = lfS_(p.substitute);
+  if (!lfIsDate_(date)) return { ok: false, code: 'BAD_DATE', message: '날짜가 올바르지 않아요.' };
+  if (LF_MEMBERS.indexOf(sub) < 0) return { ok: false, code: 'BAD_MEMBER', message: '대체 마감은 4명 중에서 골라 주세요.' };
+  var ss = lfGetSs_();
+  var assignments = lfReadAssignments_(ss);
+  var week = lfWeekAssignFor_(assignments, date);
+  if (!week) return { ok: false, code: 'NO_WEEK', message: '이 날은 마감반 주간 배정이 없어요. 관리자가 주차 배정을 먼저 넣어 주세요.' };
+  if (sub === week.owner) return { ok: false, code: 'SAME_OWNER', message: '원래 마감 담당자예요. 대체가 필요 없어요.' };
+  var leaves = lfReadLeaves_(ss).filter(function (l) { return l.date === date; });
+  if (leaves.some(function (l) { return l.name === sub; })) return { ok: false, code: 'SUB_ON_LEAVE', message: sub + '님은 이 날 ' + leaves.filter(function (l) { return l.name === sub; })[0].type + '라 대체 마감을 못 서요.' };
+
+  var sh = ss.getSheetByName(LF_TAB.assign);
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    var rows = lfReadAssignments_(ss);
+    rows.forEach(function (a) {
+      if (a.type === '대체' && a.start <= date && date <= a.end) sh.deleteRow(a.row);
+    });
+    var id = lfNewId_('D');
+    sh.getRange(sh.getLastRow() + 1, 1, 1, 8).setValues([[id, date, date, sub, '대체', '원래 마감: ' + week.owner, name, lfNowStr_()]]);
+  } finally {
+    lock.releaseLock();
+  }
+  return { ok: true, id: id, date: date, substitute: sub };
+}
+
+function lfClearSubstitute_(name, p) {
+  var date = lfFmtDate_(p.date);
+  if (!lfIsDate_(date)) return { ok: false, code: 'BAD_DATE', message: '날짜가 올바르지 않아요.' };
+  var ss = lfGetSs_();
+  var sh = ss.getSheetByName(LF_TAB.assign);
+  var removed = 0;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    var rows = lfReadAssignments_(ss);
+    rows.forEach(function (a) { if (a.type === '대체' && a.start <= date && date <= a.end) { sh.deleteRow(a.row); removed++; } });
+  } finally {
+    lock.releaseLock();
+  }
+  if (!removed) return { ok: false, code: 'NOT_FOUND', message: '지정된 대체 마감이 없어요.' };
+  return { ok: true, date: date, removed: removed };
+}
+
+/* ── 관리자 세팅 ────────────────────────────────────────── */
+function lfSaveSettings_(name, p) {
+  if (name !== LF_ADMIN) return { ok: false, code: 'FORBIDDEN', message: '정승우님만 설정을 바꿀 수 있어요.' };
+  var s = p.settings || {};
+  var ss = lfGetSs_();
+  var sh = ss.getSheetByName(LF_TAB.settings);
+  var rows = lfReadTable_(sh);
+  var byCode = {};
+  rows.forEach(function (r, i) { byCode[lfS_(r[0])] = i + 2; });
+
+  var next = {};
+  LF_SETTING_DEFS.forEach(function (d) { next[d.code] = lfS_(byCode[d.code] ? rows[byCode[d.code] - 2][2] : d.value); });
+
+  if ('generalTime' in s) {
+    if (!lfIsHM_(s.generalTime)) return { ok: false, code: 'BAD_TIME', message: '일반 기준시간은 HH:MM 형식(예 10:00)으로 넣어 주세요.' };
+    next.generalTime = lfS_(s.generalTime);
+  }
+  if ('closingTime' in s) {
+    if (!lfIsHM_(s.closingTime)) return { ok: false, code: 'BAD_TIME', message: '마감 기준시간은 HH:MM 형식(예 14:00)으로 넣어 주세요.' };
+    next.closingTime = lfS_(s.closingTime);
+  }
+  ['lateFeePerCase', 'lateFeePerMin', 'monthlyLeaveAllowance'].forEach(function (k) {
+    if (k in s) {
+      var n = Math.round(lfN_(s[k]));
+      if (n < 0) n = 0;
+      next[k] = String(n);
+    }
+  });
+  if ('monthlyLeaveLimit' in s) next.monthlyLeaveLimit = String(Math.max(1, Math.round(lfN_(s.monthlyLeaveLimit) || 1)));
+  if ('halfLeaveLimit' in s) next.halfLeaveLimit = String(Math.max(1, Math.round(lfN_(s.halfLeaveLimit) || 2)));
+
+  LF_SETTING_DEFS.forEach(function (d) {
+    if (byCode[d.code]) sh.getRange(byCode[d.code], 3).setValue(next[d.code]);
+  });
+  return { ok: true, settings: lfSettingsObj_(next) };
+}
+
+function lfAddAssignment_(name, p) {
+  if (name !== LF_ADMIN) return { ok: false, code: 'FORBIDDEN', message: '정승우님만 마감반 배정을 바꿀 수 있어요.' };
+  var start = lfFmtDate_(p.start), end = lfFmtDate_(p.end), owner = lfS_(p.owner);
+  if (!lfIsDate_(start) || !lfIsDate_(end)) return { ok: false, code: 'BAD_DATE', message: '시작일·종료일을 올바르게 넣어 주세요.' };
+  if (start > end) return { ok: false, code: 'BAD_RANGE', message: '시작일이 종료일보다 늦어요.' };
+  if (LF_MEMBERS.indexOf(owner) < 0) return { ok: false, code: 'BAD_MEMBER', message: '담당자는 4명 중에서 골라 주세요.' };
+  var ss = lfGetSs_();
+  var sh = ss.getSheetByName(LF_TAB.assign);
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  var id = lfNewId_('W');
+  try {
+    var overlap = lfReadAssignments_(ss).filter(function (a) {
+      return a.type === '주간' && !(a.end < start || a.start > end);
+    });
+    if (overlap.length) return { ok: false, code: 'OVERLAP', message: '겹치는 주간이 있어요: ' + overlap.map(function (a) { return a.start + '~' + a.end + ' ' + a.owner; }).join(', ') };
+    sh.getRange(sh.getLastRow() + 1, 1, 1, 8).setValues([[id, start, end, owner, '주간', lfS_(p.note), name, lfNowStr_()]]);
+  } finally {
+    lock.releaseLock();
+  }
+  return { ok: true, id: id };
+}
+
+function lfUpdateAssignment_(name, p) {
+  if (name !== LF_ADMIN) return { ok: false, code: 'FORBIDDEN', message: '정승우님만 마감반 배정을 바꿀 수 있어요.' };
+  var id = lfS_(p.id);
+  var ss = lfGetSs_();
+  var sh = ss.getSheetByName(LF_TAB.assign);
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    var rows = lfReadAssignments_(ss);
+    var target = null;
+    rows.forEach(function (a) { if (a.id === id) target = a; });
+    if (!target) return { ok: false, code: 'NOT_FOUND', message: '배정을 찾을 수 없어요.' };
+    var start = lfFmtDate_(p.start), end = lfFmtDate_(p.end), owner = lfS_(p.owner);
+    if (target.type === '대체') {
+      if (LF_MEMBERS.indexOf(owner) < 0) return { ok: false, code: 'BAD_MEMBER', message: '담당자는 4명 중에서 골라 주세요.' };
+      sh.getRange(target.row, 4).setValue(owner);
+      sh.getRange(target.row, 7, 1, 2).setValues([[name, lfNowStr_()]]);
+      return { ok: true, id: id };
+    }
+    if (!lfIsDate_(start) || !lfIsDate_(end)) return { ok: false, code: 'BAD_DATE', message: '시작일·종료일을 올바르게 넣어 주세요.' };
+    if (start > end) return { ok: false, code: 'BAD_RANGE', message: '시작일이 종료일보다 늦어요.' };
+    if (LF_MEMBERS.indexOf(owner) < 0) return { ok: false, code: 'BAD_MEMBER', message: '담당자는 4명 중에서 골라 주세요.' };
+    var overlap = rows.filter(function (a) { return a.id !== id && a.type === '주간' && !(a.end < start || a.start > end); });
+    if (overlap.length) return { ok: false, code: 'OVERLAP', message: '겹치는 주간이 있어요: ' + overlap.map(function (a) { return a.start + '~' + a.end + ' ' + a.owner; }).join(', ') };
+    sh.getRange(target.row, 2, 1, 3).setValues([[start, end, owner]]);
+    sh.getRange(target.row, 7, 1, 2).setValues([[name, lfNowStr_()]]);
+  } finally {
+    lock.releaseLock();
+  }
+  return { ok: true, id: id };
+}
+
+function lfDeleteAssignment_(name, p) {
+  if (name !== LF_ADMIN) return { ok: false, code: 'FORBIDDEN', message: '정승우님만 마감반 배정을 바꿀 수 있어요.' };
+  var id = lfS_(p.id);
+  var ss = lfGetSs_();
+  var sh = ss.getSheetByName(LF_TAB.assign);
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  var target = null;
+  try {
+    lfReadAssignments_(ss).forEach(function (a) { if (a.id === id) target = a; });
+    if (!target) return { ok: false, code: 'NOT_FOUND', message: '배정을 찾을 수 없어요.' };
+    sh.deleteRow(target.row);
+  } finally {
+    lock.releaseLock();
+  }
+  return { ok: true, id: id };
+}
+
+/* ── 공용정산 연동 ──────────────────────────────────────── */
+function lfSyncGongyongAction_(name, p) {
+  if (name !== LF_ADMIN) return { ok: false, code: 'FORBIDDEN', message: '정승우님만 공용정산에 반영할 수 있어요.' };
+  var yymm = lfNormYymm_(p.yymm);
+  if (!yymm) return { ok: false, code: 'BAD_YYMM', message: 'YYMM(예: 2612)을 올바르게 넣어 주세요.' };
+  var dryRun = p.dryRun !== false;
+  var r = lfSyncToGongyong_(yymm, dryRun, name);
+  return r;
+}
+
+/**
+ * 편집기에서 직접 실행하는 공용정산 동기화 (실제 반영).
+ * 예) syncLateFeeToGongyong('2612')
+ */
+function syncLateFeeToGongyong(yymm) {
+  var r = lfSyncToGongyong_(lfNormYymm_(yymm), false, 'script-editor');
+  Logger.log(JSON.stringify(r));
+  return r;
+}
+/** 편집기용 미리보기 (변경 없음) */
+function syncLateFeePreview(yymm) {
+  var r = lfSyncToGongyong_(lfNormYymm_(yymm), true, 'script-editor');
+  Logger.log(JSON.stringify(r));
+  return r;
+}
+
+function lfSyncToGongyong_(yymm, dryRun, by) {
+  yymm = lfNormYymm_(yymm);
+  if (!yymm) return { ok: false, code: 'BAD_YYMM', message: 'YYMM 형식이 아니에요.' };
+  var key = Number(yymm);
+  if (key <= LF_SYNC_MIN_KEY - 1) {
+    return { ok: false, code: 'LOCKED_MONTH', message: yymm + '월은 확정된 월이라 절대 덮어쓰지 않아요. (2612월부터 반영)' };
+  }
+  var tabName = yymm + '월';
+  var month = lfMonthOfYymm_(yymm);
+  var gss;
+  try { gss = SpreadsheetApp.openById(LF_GONGYONG_ID); } catch (e) { return { ok: false, code: 'NO_ACCESS', message: '공용정산 시트를 열 수 없어요: ' + e }; }
+  var sh = gss.getSheetByName(tabName);
+  if (!sh) return { ok: false, code: 'NO_TAB', message: '공용정산에 "' + tabName + '" 탭이 없어요.' };
+
+  var ss = lfGetSs_();
+  var settings = lfSettingsObj_(lfReadSettings_(ss).map);
+  var sum = lfComputeSummary_(month, settings, lfReadRecords_(ss), lfReadVotes_(ss), lfReadLeaves_(ss), LF_MEMBERS);
+
+  var maxRow = Math.min(Math.max(sh.getLastRow(), 40), 80);
+  var colB = sh.getRange(1, 2, maxRow, 1).getValues();
+  var titleRow = -1;
+  for (var i = 0; i < colB.length; i++) {
+    if (String(colB[i][0]).indexOf('지각비정산') >= 0) { titleRow = i + 1; break; }
+  }
+  if (titleRow < 0) return { ok: false, code: 'NO_AREA', message: tabName + ' 탭에서 지각비정산 표를 찾지 못했어요.' };
+
+  var blockRows = 12;
+  if (titleRow + blockRows - 1 > sh.getMaxRows()) blockRows = sh.getMaxRows() - titleRow + 1;
+  var range = sh.getRange(titleRow, 2, blockRows, 5); // B..F
+  var vals = range.getValues();
+  var forms = range.getFormulas();
+
+  var nameRow = {};
+  var allowRow = titleRow + 6, totalRow = titleRow + 7, perRow = titleRow + 8;
+  for (var r = 0; r < vals.length; r++) {
+    var label = lfS_(vals[r][0]);
+    if (LF_MEMBERS.indexOf(label) >= 0 && !(label in nameRow)) nameRow[label] = titleRow + r;
+    if (label.indexOf('월차미사용') >= 0 && allowRow < 0 && lenNonZero(vals[r]) <= 3) allowRow = titleRow + r;
+    if (label === '총액' && totalRow < 0) totalRow = titleRow + r;
+    if (label === '인당' && perRow < 0) perRow = titleRow + r;
+  }
+  function lenNonZero(row) { return row.filter(function (x) { return String(x).trim() !== ''; }).length; }
+  var missing = LF_MEMBERS.filter(function (n) { return !(n in nameRow); });
+  if (missing.length === LF_MEMBERS.length) { for (var mi = 0; mi < LF_MEMBERS.length; mi++) nameRow[LF_MEMBERS[mi]] = titleRow + 2 + mi; missing = []; } if (missing.length) return { ok: false, code: 'BAD_AREA', message: tabName + ' 지각비정산 표에서 이름 줄을 못 찾았어요: ' + missing.join(', ') };
+
+  var writes = [];
+  var feeByName = {}, allowByName = {};
+  sum.rows.forEach(function (x) { feeByName[x.name] = x.fee; allowByName[x.name] = x.allowance; });
+
+  LF_MEMBERS.forEach(function (n) {
+    var row = nameRow[n];
+    var idx = row - titleRow;
+    var curC = vals[idx][1], curD = vals[idx][2];
+    var newC = feeByName[n];
+    var newD = allowByName[n] > 0 ? allowByName[n] : '';
+    writes.push({ cell: 'B' + row, before: vals[idx][0], after: n }); writes.push({ cell: 'C' + row, before: curC, after: newC });
+    writes.push({ cell: 'D' + row, before: curD, after: newD });
+    // E(1인당), F(차액) 수식이 비어 있으면 수식 채움
+    if (!lfS_(forms[idx][3]) && lfS_(vals[idx][3]) === '' && perRow > 0) writes.push({ cell: 'E' + row, before: '', after: '=C' + perRow, formula: true });
+    if (!lfS_(forms[idx][4]) && lfS_(vals[idx][4]) === '') writes.push({ cell: 'F' + row, before: '', after: '=E' + row + '-C' + row + '+D' + row, formula: true });
+  });
+
+  if (allowRow > 0) {
+    var ai = allowRow - titleRow;
+    var allowVal = sum.totalAllowance > 0 ? -sum.totalAllowance : '';
+    writes.push({ cell: 'B' + allowRow, before: vals[ai][0], after: '월차미사용' }); if (!lfS_(forms[ai][1])) writes.push({ cell: 'C' + allowRow, before: vals[ai][1], after: allowVal });
+  }
+  if (totalRow > 0) {
+    var ti = totalRow - titleRow;
+    if (!lfS_(forms[ti][1]) && String(vals[ti][1]).trim() === '') writes.push({ cell: 'C' + totalRow, before: '', after: '=SUM(C' + nameRow[LF_MEMBERS[0]] + ':C' + (allowRow > 0 ? allowRow : nameRow[LF_MEMBERS[LF_MEMBERS.length - 1]]) + ')', formula: true });
+  }
+  if (perRow > 0) {
+    var pi = perRow - titleRow;
+    if (!lfS_(forms[pi][1]) && String(vals[pi][1]).trim() === '') writes.push({ cell: 'C' + perRow, before: '', after: '=C' + totalRow + '/' + LF_MEMBERS.length, formula: true });
+  }
+
+  var changedCount = 0;
+  writes.forEach(function (w) {
+    var b = (w.before instanceof Date) ? lfNowStr_() : w.before;
+    if (String(b) !== String(w.after)) changedCount++;
+  });
+
+  if (!dryRun) {
+    var lock = LockService.getScriptLock();
+    lock.waitLock(20000);
+    try {
+      writes.forEach(function (w) {
+        sh.getRange(w.cell).setValue(w.after);
+      });
+      PropertiesService.getScriptProperties().setProperty(LF_PROP_LASTSYNC, JSON.stringify({
+        yymm: yymm, tab: tabName, at: lfNowStr_(), by: by || '', totalFee: sum.totalFee, totalAllowance: sum.totalAllowance, perPerson: sum.perPerson
+      }));
+    } finally {
+      lock.releaseLock();
+    }
+  }
+
+  return {
+    ok: true, dryRun: !!dryRun, yymm: yymm, tab: tabName, month: month,
+    titleRow: titleRow, nameRows: nameRow, allowRow: allowRow, totalRow: totalRow, perRow: perRow,
+    summary: sum, writes: writes, changedCount: changedCount
+  };
+}
+
+/* ── 편집기 전용 점검/초기화 도구 (doPost 로는 노출되지 않음) ── */
+function inspectGongyong(yymm) {
+  var tabName = lfNormYymm_(yymm) + '월';
+  var ss = SpreadsheetApp.openById(LF_GONGYONG_ID);
+  var names = ss.getSheets().map(function (s) { return s.getName() + (s.isSheetHidden() ? '(H)' : ''); });
+  Logger.log('TABS: ' + names.join(', '));
+  var sh = ss.getSheetByName(tabName);
+  if (!sh) { Logger.log('NO TAB ' + tabName); return; }
+  var lastRow = Math.max(sh.getLastRow(), 32);
+  var v = sh.getRange(20, 2, 13, 6).getValues();
+  var f = sh.getRange(20, 2, 13, 6).getFormulas();
+  for (var i = 0; i < v.length; i++) {
+    Logger.log('R' + (20 + i) + ' V: ' + JSON.stringify(v[i]) + ' | F: ' + JSON.stringify(f[i]));
+  }
+}
+
+function inspectAllTabs() {
+  var ss = lfGetSs_();
+  Logger.log('URL=' + ss.getUrl() + ' ID=' + ss.getId());
+  ss.getSheets().forEach(function (sh) {
+    Logger.log('TAB ' + sh.getName() + ' rows=' + sh.getLastRow() + ' hidden=' + sh.isSheetHidden());
+  });
+  Logger.log('SETTINGS=' + JSON.stringify(lfReadSettings_(ss)));
+  Logger.log('ASSIGN=' + JSON.stringify(lfReadAssignments_(ss)));
+  Logger.log('USERS=' + JSON.stringify(lfReadTable_(ss.getSheetByName(LF_TAB.users))));
+}
+
+/** 검증 후 4명 전원 needsInit:true 로 원복 (편집기 전용) */
+function devResetAllUsers() {
+  var ss = lfGetSs_();
+  var sh = lfEnsureUsers_(ss);
+  var last = sh.getLastRow();
+  if (last >= 2) {
+    var names = sh.getRange(2, 1, last - 1, 1).getValues();
+    for (var i = 0; i < names.length; i++) {
+      var nm = lfS_(names[i][0]);
+      if (!nm) continue;
+      sh.getRange(i + 2, 1, 1, 7).setValues([[nm, '', '', 'TRUE', nm === LF_ADMIN ? 'admin' : 'member', '', lfNowStr_()]]);
+    }
+  }
+  PropertiesService.getScriptProperties().deleteProperty(LF_PROP_SESSIONS);
+  Logger.log('devResetAllUsers 완료');
+}
+
+/** 검증용 테스트 데이터 전량 삭제 + 마감반배정/설정 초기값 복원 (편집기 전용) */
+function devWipeTestData() {
+  var ss = lfGetSs_();
+  [LF_TAB.records, LF_TAB.leaves, LF_TAB.votes, LF_TAB.summary].forEach(function (nm) {
+    var sh = ss.getSheetByName(nm);
+    var last = sh.getLastRow();
+    if (last >= 2) sh.getRange(2, 1, last - 1, sh.getLastColumn()).clearContent();
+  });
+  // 마감반배정: 대체 행은 모두 삭제, 주간 4개 기본값으로 복원
+  var as = ss.getSheetByName(LF_TAB.assign);
+  var lastA = as.getLastRow();
+  if (lastA >= 2) as.getRange(2, 1, lastA - 1, as.getLastColumn()).clearContent();
+  var now = lfNowStr_();
+  var arows = LF_DEFAULT_ASSIGN.map(function (a) { return [a.id, a.start, a.end, a.owner, '주간', '', '초기세팅', now]; });
+  as.getRange(2, 1, arows.length, 8).setValues(arows);
+  // 설정 기본값
+  var st = ss.getSheetByName(LF_TAB.settings);
+  var lastS = st.getLastRow();
+  if (lastS >= 2) st.getRange(2, 1, lastS - 1, st.getLastColumn()).clearContent();
+  var rows = LF_SETTING_DEFS.map(function (d) { return [d.code, d.label, d.value, d.unit, d.desc]; });
+  st.getRange(2, 1, rows.length, 5).setValues(rows);
+  PropertiesService.getScriptProperties().deleteProperty(LF_PROP_LASTSYNC);
+  Logger.log('devWipeTestData 완료');
+}
+
+/** 검증용: 현재 설정/요약 상태 로그 */
+function devStatus(month) {
+  var ss = lfGetSs_();
+  var st = lfGetState_(LF_ADMIN, { month: month || '' });
+  Logger.log('month=' + st.month + ' summary=' + JSON.stringify(st.summary));
+  Logger.log('calendar=' + JSON.stringify(st.calendar.map(function (c) { return c.date.slice(8) + ':' + (c.closing || '미정') + '|일반:' + c.general.map(function (n) { return LF_SHORT[n]; }).join(',') + '|휴:' + c.off.map(function (o) { return o.type + ':' + LF_SHORT[o.name]; }).join(',') + (c.closingPending ? '|대체필요' : ''); })));
+}
