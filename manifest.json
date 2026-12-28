@@ -1,0 +1,18 @@
+{
+  "id": "./",
+  "name": "지각비 정산 · 3TEAM",
+  "short_name": "지각비 정산",
+  "description": "3TEAM 지각비 정산 — 출근 인증·휴무/월차 달력·마감반 1주 순환·월별 지각비 정산",
+  "lang": "ko",
+  "dir": "ltr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#0F3D2E",
+  "background_color": "#F3F4F6",
+  "icons": [
+    { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}
