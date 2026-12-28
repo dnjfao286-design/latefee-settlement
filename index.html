@@ -702,8 +702,8 @@
 
       /* 이번 달 인증·인정 기록 */
       h += '<div class="card">';
-      h += '<div class="card-h"><div class="card-t">이번 달 인증·인정 기록</div><div class="card-s">' + (d.records.length) + '건</div></div>';
       var recs = d.records.filter(function (r) { return r.status === '유효'; });
+      h += '<div class="card-h"><div class="card-t">이번 달 인증·인정 기록</div><div class="card-s">' + recs.length + '건</div></div>';
       if (!recs.length) {
         h += '<div class="hint">이번 달 출근 인증 기록이 없어요.</div>';
       } else {
