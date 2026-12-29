@@ -284,6 +284,11 @@ function lfSplitOwners_(s) {
   });
   return out;
 }
+/* 지각 분: 기준시각과 같은 시각(예: 일반 10:30)도 지각으로 본다 (10:29까지는 정상) */
+function lfLateMin_(baseTime, hhmm) {
+  var b = lfHmToMin_(baseTime), t = lfHmToMin_(hhmm);
+  return t >= b ? (t - b + 1) : 0;
+}
 /* 지각비 계산: 시간대별 구간에 걸리면 그 금액, 없으면 기본 단가(건당 + 분당×지각분) */
 function lfCalcLateFee_(settings, bands, half, hhmm, lateMin) {
   if (lateMin <= 0) return { fee: 0, band: null };
@@ -1137,9 +1142,7 @@ function lfSubmitAttendance_(name, p) {
   var isClosing = plan.closing.indexOf(name) >= 0;
   var half = isClosing ? '마감' : '일반';
   var baseTime = isClosing ? settings.closingTime : settings.generalTime;
-  var baseMin = lfHmToMin_(baseTime);
-  var nowMin = lfHmToMin_(hhmm);
-  var lateMin = Math.max(0, nowMin - baseMin);
+  var lateMin = lfLateMin_(baseTime, hhmm);
   var lateFlag = lateMin > 0 ? '지각' : '정상';
   var calc = lfCalcLateFee_(settings, feeBands, half, hhmm, lateMin);
   var fee = calc.fee;
@@ -1908,7 +1911,7 @@ function devTestFeeBands() {
   cases.forEach(function (c) {
     var half = c[0], hm = c[1];
     var base = half === '마감' ? settings.closingTime : settings.generalTime;
-    var lateMin = Math.max(0, lfHmToMin_(hm) - lfHmToMin_(base));
+    var lateMin = lfLateMin_(base, hm);
     var r = lfCalcLateFee_(settings, bands, half, hm, lateMin);
     lines.push(half + ' ' + hm + ' → ' + r.fee + '원' + (r.band ? ' [' + r.band.start + '~' + r.band.end + ']' : ' [기본단가]'));
   });
