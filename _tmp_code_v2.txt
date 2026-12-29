@@ -637,7 +637,8 @@ function lfReadSettings_(ss) {
   rows.forEach(function (r) {
     var code = lfS_(r[0]);
     if (!code) return;
-    var vv0 = (r[2] instanceof Date) ? Utilities.formatDate(r[2], LF_TZ, 'HH:mm') : r[2];
+    var vv0 = r[2];
+    if (vv0 instanceof Date) vv0 = (code === 'noShowApplyFrom') ? Utilities.formatDate(vv0, LF_TZ, 'yyyy-MM-dd') : Utilities.formatDate(vv0, LF_TZ, 'HH:mm');
     var o = { code: code, label: lfS_(r[1]), value: lfS_(vv0), unit: lfS_(r[3]), desc: lfS_(r[4]) };
     out[code] = o.value;
     list.push(o);
@@ -1409,7 +1410,7 @@ function lfSaveSettings_(name, p) {
   rows.forEach(function (r, i) { byCode[lfS_(r[0])] = i + 2; });
 
   var next = {};
-  LF_SETTING_DEFS.forEach(function (d) { var v0 = byCode[d.code] ? rows[byCode[d.code] - 2][2] : d.value; if (v0 instanceof Date) v0 = Utilities.formatDate(v0, LF_TZ, 'HH:mm'); next[d.code] = lfS_(v0); });
+  LF_SETTING_DEFS.forEach(function (d) { var v0 = byCode[d.code] ? rows[byCode[d.code] - 2][2] : d.value; if (v0 instanceof Date) v0 = (d.code === 'noShowApplyFrom') ? Utilities.formatDate(v0, LF_TZ, 'yyyy-MM-dd') : Utilities.formatDate(v0, LF_TZ, 'HH:mm'); next[d.code] = lfS_(v0); });
 
   if ('generalTime' in s) {
     if (!lfIsHM_(s.generalTime)) return { ok: false, code: 'BAD_TIME', message: '일반 기준시간은 HH:MM 형식(예 10:30)으로 넣어 주세요.' };
@@ -1839,11 +1840,19 @@ function devResetUser(target) {
   Logger.log('devResetUser 완료: ' + target);
 }
 
-/** 편집기 전용: 검증용 세션 토큰 발급(USERS·비밀번호는 그대로 둠) */
+/** 편집기 전용: 검증용 세션 토큰 발급(USERS·비밀번호는 그대로 둠). 인자 없이 실행하면 정승우 */
 function devIssueToken(name) {
-  var tk = lfIssueToken_(lfS_(name));
-  Logger.log('DEV_TOKEN=' + tk.token);
+  var who = lfS_(name) || LF_ADMIN;
+  var tk = lfIssueToken_(who);
+  Logger.log('DEV_TOKEN=' + who + ':' + tk.token);
   return tk.token;
+}
+/** 편집기 전용: 4명 검증용 토큰 한번에 발급 */
+function devIssueAllTokens() {
+  var out = {};
+  LF_MEMBERS.forEach(function (n) { out[n] = lfIssueToken_(n).token; });
+  Logger.log('DEV_TOKENS=' + JSON.stringify(out));
+  return out;
 }
 
 /** 편집기 전용: 지정 시각(ms) 이후에 만들어진 세션만 정리 (기존 로그인 유지) */
