@@ -1,0 +1,204 @@
+/**
+ * 팀어택 정산 — 배달중(DELIVERING) 자동 출근 연동 (v24, 2026-12-29)
+ *
+ * pushRealtimeBatch 가 이 파일의 riderLatefeeAutoCheckIn_ 를 호출한다.
+ *  - 매핑 4인만 (절대 틀리면 안 됨):
+ *      백두현2878 → 백두현 / 최용석3238 → 정승우 / 이민기6234 → 이민기 / 최준수6742 → 최준수
+ *  - 직전 배치 상태가 delivering 이 아니고 이번 배치가 delivering 일 때만 호출
+ *      (prevState !== 'delivering' && nextState === 'delivering' — WAITING 전환은 트리거 아님)
+ *  - 지각비 정산 API 의 autoCheckIn 웹훅을 호출한다.
+ *      공용 시크릿은 ScriptProperties 'LATEFEE_AUTO_KEY' (코드·로그·시트에 평문 저장하지 않음)
+ *  - 웹훅이 inserted:true 로 답했을 때만 본인에게 OneSignal 푸시 발송.
+ *      대상: 지각비 정산 앱이 등록한 구독자 태그 latefee_user_{이름해시} = "1"
+ *      ※ OneSignal.login() 을 절대 호출하지 않는다 (기사용/관리자 external_id 를 덮어쓰지 않도록 태그만 사용)
+ *      제목·내용 en + ko 둘 다 포함. 발송 결과는 '알림_발송_로그' 시트에 남긴다.
+ *  - 모든 실패는 이 함수 안에서 삼키고 pushRealtimeBatch 본업(시트 반영)에 영향을 주지 않는다.
+ */
+
+var LATEFEE_API_URL = 'https://script.google.com/macros/s/AKfycbwdKV9rTAUFD2zu4jxgaWONlx8VwCyyQp88kbyq4XY1tgOZICWfzKVT8IhiVV73oFJxTg/exec';
+var LATEFEE_AUTO_KEY_PROP = 'LATEFEE_AUTO_KEY';
+var LATEFEE_PWA_URL = 'https://dnjfao286-design.github.io/latefee-settlement/';
+var RIDER_LATEFEE_MAP = {
+  '백두현2878': '백두현',
+  '최용석3238': '정승우',
+  '이민기6234': '이민기',
+  '최준수6742': '최준수'
+};
+var RIDER_LATEFEE_MEMO_PREFIX = '배달중 자동 출근 기록';
+
+/* 지각비 정산 앱(PWA)의 latefeeTagKey 와 같은 규칙: djb2 32bit → base36 (영문·숫자·밑줄만) */
+function riderLatefeeTagKey_(name) {
+  var s = String(name == null ? '' : name);
+  var h = 5381;
+  for (var i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+  return 'latefee_user_' + h.toString(36);
+}
+
+function riderLatefeeAutoKey_() {
+  try {
+    return String(PropertiesService.getScriptProperties().getProperty(LATEFEE_AUTO_KEY_PROP) || '').trim();
+  } catch (e) { return ''; }
+}
+
+/* 직전 배치 상태와 비교해 매핑 4인의 'DELIVERING 전환'만 골라 autoCheckIn 을 호출한다.
+   matrix 행: [USER_ID, 기준일, 수집시각, 거절무시_원본, 취소_원본, 완료_원본, 취소_추정, 완료_추정, 비고]
+   반환: { transitions, called, inserted, already, errors, pushed, detail[] } */
+function riderLatefeeAutoCheckIn_(date, updatedAt, prevByUser, matrix) {
+  var res = { transitions: 0, called: 0, inserted: 0, already: 0, errors: 0, pushed: 0, detail: [] };
+  if (!matrix || !matrix.length) return res;
+
+  var todo = [];
+  for (var i = 0; i < matrix.length; i++) {
+    var row = matrix[i];
+    var uid = String(row[0] == null ? '' : row[0]).trim();
+    var mapped = RIDER_LATEFEE_MAP[uid];
+    if (!mapped) continue;
+    var prev = prevByUser ? prevByUser[uid] : null;
+    var prevState = prev ? riderPushStateFromNote_(prev.note) : '';
+    var nextState = riderPushStateFromNote_(row[8]);
+    if (prevState !== 'delivering' && nextState === 'delivering') {
+      todo.push({ uid: uid, name: mapped });
+    }
+  }
+  if (!todo.length) return res;
+  res.transitions = todo.length;
+
+  var key = riderLatefeeAutoKey_();
+  if (!key) { res.errors = todo.length; res.reason = 'NO_KEY'; return res; }
+
+  for (var j = 0; j < todo.length; j++) {
+    var t = todo[j];
+    var out = null;
+    try {
+      var r = UrlFetchApp.fetch(LATEFEE_API_URL, {
+        method: 'post',
+        contentType: 'text/plain;charset=utf-8',
+        payload: JSON.stringify({ action: 'autoCheckIn', key: key, riderId: t.uid, name: t.name, date: date, time: updatedAt }),
+        muteHttpExceptions: true,
+        followRedirects: true
+      });
+      var code = r.getResponseCode();
+      try { out = JSON.parse(r.getContentText()); } catch (eParse) { out = null; }
+      if (!out) out = { ok: false, code: 'BAD_RESPONSE', http: code };
+    } catch (eFetch) {
+      out = { ok: false, code: 'FETCH_ERROR', message: String(eFetch && eFetch.message ? eFetch.message : eFetch) };
+    }
+    res.called++;
+    if (!out || !out.ok) {
+      res.errors++;
+      res.detail.push({ riderId: t.uid, name: t.name, ok: false, code: out && out.code });
+      continue;
+    }
+    if (out.inserted) {
+      res.inserted++;
+      var pr = null;
+      try { pr = riderLatefeePushAutoCheckIn_(date, updatedAt, t.uid, t.name, out); } catch (ePush) { pr = null; }
+      if (pr && pr.delivered) res.pushed++;
+      res.detail.push({
+        riderId: t.uid, name: t.name, ok: true, inserted: true,
+        fee: out.fee, holiday: !!out.holiday, half: out.half,
+        push: pr ? { delivered: !!pr.delivered, http: pr.res ? pr.res.http : 0, recipients: pr.res ? pr.res.recipients : null } : null
+      });
+    } else {
+      res.already++;
+      res.detail.push({ riderId: t.uid, name: t.name, ok: true, inserted: false, already_exists: true });
+    }
+  }
+  return res;
+}
+
+/* autoCheckIn 이 inserted:true 일 때만 본인(지각비 앱 구독자 태그)에게 완료 푸시 발송 */
+function riderLatefeePushAutoCheckIn_(date, updatedAt, riderId, name, rec) {
+  var tagKey = riderLatefeeTagKey_(name);
+  var hhmm = String((rec && (rec.hhmm || rec.time)) || updatedAt || '').slice(0, 5);
+  var holiday = !!(rec && rec.holiday);
+  var fee = rec ? Math.round(riderNum_(rec.fee)) : 0;
+  var headingKo = '✅ 출근 자동입력 완료 (' + hhmm + ')';
+  var headingEn = '✅ Auto check-in saved (' + hhmm + ')';
+  var bodyKo, bodyEn;
+  if (holiday) {
+    bodyKo = name + '님 · 휴무일 기록(벌금 제외)';
+    bodyEn = name + ' · day-off record (no penalty)';
+  } else {
+    bodyKo = name + '님 · 지각비 ' + fee.toLocaleString('ko-KR') + '원 (앱 기준)';
+    bodyEn = name + ' · late fee ' + fee.toLocaleString('en-US') + ' KRW (app time)';
+  }
+  var res = riderPushSend_({
+    app_id: RIDER_ONESIGNAL_APP_ID,
+    filters: [{ field: 'tag', key: tagKey, relation: '=', value: '1' }],
+    target_channel: 'push',
+    headings: { en: headingEn, ko: headingKo },
+    contents: { en: bodyEn, ko: bodyKo },
+    url: LATEFEE_PWA_URL
+  });
+  var delivered = !!(res && res.ok && res.id && !(res.recipients != null && Number(res.recipients) <= 0));
+  try { riderLatefeeLogPush_(date, updatedAt, riderId, name, delivered, res); } catch (eLog) {}
+  return { delivered: delivered, method: 'tag', res: res };
+}
+
+/* 알림_발송_로그 시트에 남긴다 (기존 즐겨찾기 알림 로그와 같은 시트·열, 최근 100행 유지) */
+function riderLatefeeLogPush_(date, updatedAt, riderId, name, delivered, res) {
+  var ss = riderOpenSs_();
+  var sh = ss.getSheetByName(RIDER_PUSH_LOG_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(RIDER_PUSH_LOG_SHEET);
+    sh.getRange(1, 1, 1, RIDER_PUSH_LOG_HEADERS.length).setValues([RIDER_PUSH_LOG_HEADERS]);
+  }
+  var nowText = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd HH:mm:ss');
+  var rr = res || {};
+  var errText = rr.errors ? String(JSON.stringify(rr.errors)).slice(0, 300) : String(rr.reason || rr.message || '');
+  var row = [
+    nowText, date, updatedAt, riderId, name, '출근자동입력', '본인', 'tag',
+    rr.http != null ? rr.http : '',
+    rr.recipients != null ? rr.recipients : '',
+    delivered ? 'OK' : 'FAIL',
+    errText.slice(0, 500),
+    rr.id || ''
+  ];
+  sh.getRange(sh.getLastRow() + 1, 1, 1, RIDER_PUSH_LOG_HEADERS.length).setValues([row]);
+  var last = sh.getLastRow();
+  if (last > RIDER_PUSH_LOG_MAX_ROWS + 1) sh.deleteRows(2, last - (RIDER_PUSH_LOG_MAX_ROWS + 1));
+}
+
+/* 편집기 전용: autoCheckIn 연동 점검 — mock 전환으로 매핑 4인·WAITING 무시·중복 무시를 실제 API 로 확인 */
+function devTestLatefeeAuto() {
+  var prev = {
+    '백두현2878': { note: 'WAITING' },
+    '최용석3238': { note: 'OFF' },
+    '이민기6234': { note: 'DELIVERING' },
+    '최준수6742': { note: 'WAITING' },
+    '남모름9999': { note: 'OFF' },
+    '대기자1111': { note: 'OFF' }
+  };
+  var matrix = [
+    ['백두현2878', '2027-01-04', '11:45', 0, 0, 0, 0, 0, 'DELIVERING'],
+    ['최용석3238', '2027-01-04', '11:45', 0, 0, 0, 0, 0, 'DELIVERING'],
+    ['이민기6234', '2027-01-04', '11:45', 0, 0, 0, 0, 0, 'DELIVERING'],
+    ['최준수6742', '2027-01-04', '11:45', 0, 0, 0, 0, 0, 'DELIVERING'],
+    ['남모름9999', '2027-01-04', '11:45', 0, 0, 0, 0, 0, 'DELIVERING'],
+    ['대기자1111', '2027-01-04', '11:45', 0, 0, 0, 0, 0, 'WAITING']
+  ];
+  var out = riderLatefeeAutoCheckIn_('2027-01-04', '11:45', prev, matrix);
+  Logger.log('LATEFEE_TEST_1=' + JSON.stringify(out));
+  return out;
+}
+function devTestLatefeeAuto2() {
+  /* 같은 입력을 다시 호출 → already_exists 로 전부 무시(inserted 0) 되어야 함 */
+  var prev = { '백두현2878': { note: 'WAITING' }, '최용석3238': { note: 'OFF' }, '최준수6742': { note: 'WAITING' } };
+  var matrix = [
+    ['백두현2878', '2027-01-04', '12:05', 0, 0, 0, 0, 0, 'DELIVERING'],
+    ['최용석3238', '2027-01-04', '12:05', 0, 0, 0, 0, 0, 'DELIVERING'],
+    ['최준수6742', '2027-01-04', '12:05', 0, 0, 0, 0, 0, 'DELIVERING']
+  ];
+  var out = riderLatefeeAutoCheckIn_('2027-01-04', '12:05', prev, matrix);
+  Logger.log('LATEFEE_TEST_2=' + JSON.stringify(out));
+  return out;
+}
+function devTestLatefeeAutoHoliday() {
+  /* 2027-01-05(화) 이민기 고정휴무 — 기록은 남기고 지각비 0원(휴무일 기록 · 벌금 제외) */
+  var prev = { '이민기6234': { note: 'WAITING' } };
+  var matrix = [['이민기6234', '2027-01-05', '11:45', 0, 0, 0, 0, 0, 'DELIVERING']];
+  var out = riderLatefeeAutoCheckIn_('2027-01-05', '11:45', prev, matrix);
+  Logger.log('LATEFEE_TEST_3=' + JSON.stringify(out));
+  return out;
+}
