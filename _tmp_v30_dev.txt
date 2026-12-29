@@ -1,0 +1,71 @@
+/** 임시 검증 도우미 (v30 라이브 테스트 후 삭제) */
+function devV30AddTempAdmin() {
+  var ss = SpreadsheetApp.openById(ADMIN_SS_ID);
+  var sh = ss.getSheetByName('ADMINS');
+  var t = riderTable_(ss, 'ADMINS');
+  var cId = t.idx['USER_ID'];
+  for (var i = t.rows.length - 1; i >= 0; i--) {
+    if (String(t.rows[i][cId]).trim() === 'v30test') sh.deleteRow(i + 2);
+  }
+  var out = [];
+  for (var h = 0; h < t.headers.length; h++) {
+    var hd = t.headers[h];
+    if (hd === 'USER_ID') out.push('v30test');
+    else if (hd === 'NAME') out.push('v30temp');
+    else if (hd === 'ROLE') out.push('SUPER_ADMIN');
+    else if (hd === 'PIN_HASH') out.push(adminHashPw_('V30temp!pass'));
+    else if (hd === 'IS_ACTIVE') out.push(true);
+    else if (hd === 'NOTE') out.push('v30 라이브 테스트 임시 — 자동 삭제');
+    else out.push('');
+  }
+  sh.getRange(sh.getLastRow() + 1, 1, 1, out.length).setValues([out]);
+  return 'added v30test';
+}
+
+function devV30Cleanup() {
+  var ss = SpreadsheetApp.openById(ADMIN_SS_ID);
+  var log = [];
+  var ash = ss.getSheetByName('ADMINS');
+  var at = riderTable_(ss, 'ADMINS');
+  var cId = at.idx['USER_ID'];
+  for (var i = at.rows.length - 1; i >= 0; i--) {
+    if (String(at.rows[i][cId]).trim() === 'v30test') { ash.deleteRow(i + 2); log.push('admin removed'); }
+  }
+  var lsh = ss.getSheetByName(RIDER_ACCESS_LOG_SHEET);
+  if (lsh) {
+    var lt = riderTable_(ss, RIDER_ACCESS_LOG_SHEET);
+    for (var j = lt.rows.length - 1; j >= 0; j--) {
+      var dev = String(riderCell_(lt, lt.rows[j], 'DEVICE')).trim();
+      if (dev === 'v30-live-test' || dev === 'v30-live-open') { lsh.deleteRow(j + 2); log.push('log removed'); }
+    }
+  }
+  var csh = ss.getSheetByName(VENDOR_CMD_SHEET);
+  if (csh) {
+    var ct = riderTable_(ss, VENDOR_CMD_SHEET);
+    for (var k = ct.rows.length - 1; k >= 0; k--) {
+      var note = String(riderCell_(ct, ct.rows[k], 'NOTE')).trim();
+      var rn = String(riderCell_(ct, ct.rows[k], 'RIDER_NAME')).trim();
+      if (note === 'v30-live-test' || rn.indexOf('V30테스트') === 0) { csh.deleteRow(k + 2); log.push('cmd removed'); }
+    }
+  }
+  var ush = ss.getSheetByName(RIDER_ACTIVE_SHEET);
+  if (ush) {
+    var ut = riderTable_(ss, RIDER_ACTIVE_SHEET);
+    for (var m = ut.rows.length - 1; m >= 0; m--) {
+      var uu = String(riderCell_(ut, ut.rows[m], 'USER_ID')).trim();
+      if (uu.indexOf('V30테스트') === 0) { ush.deleteRow(m + 2); log.push('active removed'); }
+    }
+  }
+  try { riderCacheBump_(); } catch (e) {}
+  return log.join(', ') || 'nothing to clean';
+}
+
+function devV30Summary() {
+  var ss = SpreadsheetApp.openById(ADMIN_SS_ID);
+  var out = { sheets: [], rows: {} };
+  ['기사_활성상태', '벤더_명령큐', '기사_접속로그', 'ADMINS'].forEach(function (n) {
+    var sh = ss.getSheetByName(n);
+    out.sheets.push(n + ':' + (sh ? (sh.getLastRow() - 1) + ' rows' : 'none'));
+  });
+  return out.sheets.join(' | ');
+}
