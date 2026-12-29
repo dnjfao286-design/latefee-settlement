@@ -52,13 +52,30 @@ var LF_FIXEDOFF_HEADERS = ['이름', '요일', '비고', '수정시각'];
 var LF_FEEBAND_HEADERS = ['id', '반구분', '시작시각', '종료시각', '금액', '메모', '수정자', '수정시각'];
 
 var LF_SETTING_DEFS = [
-  { code: 'generalTime', label: '일반 기준시간', value: '10:00', unit: 'HH:MM', desc: '일반(오픈반 포함) 출근 기준 시간' },
-  { code: 'closingTime', label: '마감 기준시간', value: '14:00', unit: 'HH:MM', desc: '마감반 출근 기준 시간' },
-  { code: 'lateFeePerCase', label: '지각비 단가(건당)', value: '10000', unit: '원', desc: '지각 1건당 기본 지각비' },
-  { code: 'lateFeePerMin', label: '지각비 단가(분당)', value: '0', unit: '원/분', desc: '지각 1분당 추가 금액 (0이면 건당만)' },
+  { code: 'generalTime', label: '일반 기준시간', value: '10:30', unit: 'HH:MM', desc: '일반(오픈반 포함) 출근 기준 시간 — 10:30부터 지각비 구간 적용' },
+  { code: 'closingTime', label: '마감 기준시간', value: '11:30', unit: 'HH:MM', desc: '마감반 출근 기준 시간 — 11:30부터 지각비 구간 적용' },
+  { code: 'lateFeePerCase', label: '지각비 단가(건당)', value: '10000', unit: '원', desc: '시간대별 구간에 안 걸릴 때 지각 1건당 기본 지각비' },
+  { code: 'lateFeePerMin', label: '지각비 단가(분당)', value: '0', unit: '원/분', desc: '시간대별 구간에 안 걸릴 때 지각 1분당 추가 금액 (0이면 건당만)' },
   { code: 'monthlyLeaveAllowance', label: '월차 미사용 수당', value: '200000', unit: '원', desc: '그 달 월차를 다 안 쓰면 받는 금액' },
   { code: 'monthlyLeaveLimit', label: '월차 허용 횟수', value: '1', unit: '회/월', desc: '한 달에 쓸 수 있는 월차 횟수' },
-  { code: 'halfLeaveLimit', label: '반차 허용 횟수', value: '2', unit: '회/월', desc: '월차 미사용 시 쓸 수 있는 반차 횟수' }
+  { code: 'halfLeaveLimit', label: '반차 허용 횟수', value: '2', unit: '회/월', desc: '월차 미사용 시 쓸 수 있는 반차 횟수' },
+  { code: 'noShowFeeGeneral', label: '미입력 벌금(일반반)', value: '200000', unit: '원', desc: '일반반 근무일인데 당일 출근 기록(사진·메모)이 없을 때' },
+  { code: 'noShowFeeClosing', label: '미입력 벌금(마감반)', value: '200000', unit: '원', desc: '마감반 근무일인데 당일 출근 기록(사진·메모)이 없을 때' },
+  { code: 'noShowApplyFrom', label: '미입력 벌금 적용 시작일', value: '2027-01-01', unit: 'YYYY-MM-DD', desc: '이 날짜부터 미입력 벌금을 계산 (그 이전 날짜·오늘·미래 날짜는 제외)' }
+];
+
+/* 시간대별 지각비 구간 기본값 (2026-12-29 정승우님 확정 — 실제 초기 데이터) */
+var LF_DEFAULT_FEE_BANDS = [
+  { id: 'B_G1', half: '일반', start: '10:30', end: '11:29', amount: 10000, memo: '일반 10:30 지각' },
+  { id: 'B_G2', half: '일반', start: '11:30', end: '12:29', amount: 20000, memo: '일반 11:30' },
+  { id: 'B_G3', half: '일반', start: '12:30', end: '13:29', amount: 30000, memo: '일반 12:30' },
+  { id: 'B_G4', half: '일반', start: '13:30', end: '16:29', amount: 50000, memo: '일반 13:30' },
+  { id: 'B_G5', half: '일반', start: '16:30', end: '23:59', amount: 100000, memo: '일반 16:30' },
+  { id: 'B_C1', half: '마감', start: '11:30', end: '12:29', amount: 10000, memo: '마감 11:30' },
+  { id: 'B_C2', half: '마감', start: '12:30', end: '13:29', amount: 20000, memo: '마감 12:30' },
+  { id: 'B_C3', half: '마감', start: '13:30', end: '14:29', amount: 30000, memo: '마감 13:30' },
+  { id: 'B_C4', half: '마감', start: '14:30', end: '17:29', amount: 50000, memo: '마감 14:30' },
+  { id: 'B_C5', half: '마감', start: '17:30', end: '23:59', amount: 100000, memo: '마감 17:30' }
 ];
 
 /* 고정휴무 기본값: 백두현 수 / 정승우·최준수 목 / 이민기 화  (0=일 … 6=토) */
@@ -353,6 +370,15 @@ function setupAll() {
     var rows = LF_SETTING_DEFS.map(function (d) { return [d.code, d.label, d.value, d.unit, d.desc]; });
     st.getRange(2, 1, rows.length, 5).setValues(rows);
   }
+  lfEnsureSettingRows_(st);
+
+  /* 지각비구간 기본값 (비어 있을 때만 — 2026-12-29 정승우님 확정 초기값) */
+  var fbsh = ss.getSheetByName(LF_TAB.feeBands);
+  if (fbsh.getLastRow() < 2) {
+    var bnow = lfNowStr_();
+    var brows = LF_DEFAULT_FEE_BANDS.map(function (b) { return [b.id, b.half, b.start, b.end, b.amount, b.memo, '초기세팅', bnow]; });
+    fbsh.getRange(2, 1, brows.length, 8).setValues(brows);
+  }
 
   /* 고정휴무 기본값 */
   var fo = ss.getSheetByName(LF_TAB.fixedOff);
@@ -588,6 +614,16 @@ function lfReadTable_(sh) {
   return v;
 }
 
+function lfEnsureSettingRows_(sh) {
+  var rows = lfReadTable_(sh);
+  var have = {};
+  rows.forEach(function (r) { var c = lfS_(r[0]); if (c) have[c] = true; });
+  var add = [];
+  LF_SETTING_DEFS.forEach(function (d) { if (!have[d.code]) add.push([d.code, d.label, d.value, d.unit, d.desc]); });
+  if (add.length) sh.getRange(sh.getLastRow() + 1, 1, add.length, 5).setValues(add);
+  return add.length;
+}
+
 function lfReadSettings_(ss) {
   var sh = ss.getSheetByName(LF_TAB.settings);
   var out = {};
@@ -610,13 +646,16 @@ function lfReadSettings_(ss) {
 
 function lfSettingsObj_(map) {
   return {
-    generalTime: lfIsHM_(map.generalTime) ? map.generalTime : '10:00',
-    closingTime: lfIsHM_(map.closingTime) ? map.closingTime : '14:00',
+    generalTime: lfIsHM_(map.generalTime) ? map.generalTime : '10:30',
+    closingTime: lfIsHM_(map.closingTime) ? map.closingTime : '11:30',
     lateFeePerCase: lfN_(map.lateFeePerCase),
     lateFeePerMin: lfN_(map.lateFeePerMin),
     monthlyLeaveAllowance: lfN_(map.monthlyLeaveAllowance),
     monthlyLeaveLimit: Math.max(1, Math.round(lfN_(map.monthlyLeaveLimit) || 1)),
-    halfLeaveLimit: Math.max(1, Math.round(lfN_(map.halfLeaveLimit) || 2))
+    halfLeaveLimit: Math.max(1, Math.round(lfN_(map.halfLeaveLimit) || 2)),
+    noShowFeeGeneral: Math.max(0, Math.round(lfN_(map.noShowFeeGeneral))),
+    noShowFeeClosing: Math.max(0, Math.round(lfN_(map.noShowFeeClosing))),
+    noShowApplyFrom: lfIsDate_(map.noShowApplyFrom) ? lfS_(map.noShowApplyFrom) : '2027-01-01'
   };
 }
 
@@ -861,17 +900,57 @@ function lfEffectiveRecord_(r, votesByRec) {
   return res;
 }
 
-function lfComputeSummary_(month, settings, records, votes, leaves, members) {
+/* 미입력(노쇼) 벌금: 적용 시작일 ~ 어제까지, 근무일인데 그 날 유효한 출근 기록이 없는 사람.
+ *  · 무근무(휴무·월차)는 제외. 오늘·미래 날짜는 아직 미입력이 아니다.
+ *  · 마감반 배정(근무표)이 없는 날은 제외.
+ */
+function lfComputeNoShows_(month, settings, assignments, records, leaves, fixedOffs, today) {
+  var out = [];
+  var applyFrom = lfIsDate_(settings.noShowApplyFrom) ? lfS_(settings.noShowApplyFrom) : '2027-01-01';
+  var m = /^(\d{4})-(\d{2})$/.exec(month);
+  if (!m) return out;
+  var y = Number(m[1]), mo = Number(m[2]);
+  var days = lfDaysInMonth_(y, mo);
+  var recNames = {};
+  records.forEach(function (r) { if (r.status === '유효') recNames[r.date + '|' + r.name] = true; });
+  var yest = new Date(new Date(today + 'T00:00:00Z').getTime() - 86400000).toISOString().slice(0, 10);
+  for (var i = 1; i <= days; i++) {
+    var ds = month + '-' + lfPad2_(i);
+    if (ds < applyFrom) continue;
+    if (ds > yest) continue;
+    var plan = lfDayPlan_(ds, assignments, leaves, LF_MEMBERS, fixedOffs);
+    if (!plan.baseOwners || !plan.baseOwners.length) continue;
+    for (var j = 0; j < LF_MEMBERS.length; j++) {
+      var n = LF_MEMBERS[j];
+      var offHit = null;
+      plan.off.forEach(function (o) { if (o.name === n) offHit = o; });
+      if (offHit && (offHit.kind === '휴무' || offHit.kind === '월차')) continue;
+      if (recNames[ds + '|' + n]) continue;
+      var isClos = plan.closing.indexOf(n) >= 0;
+      var fee = isClos ? settings.noShowFeeClosing : settings.noShowFeeGeneral;
+      if (fee > 0) out.push({ date: ds, name: n, half: isClos ? '마감' : '일반', fee: fee });
+    }
+  }
+  return out;
+}
+
+function lfComputeSummary_(month, settings, records, votes, leaves, members, noShows) {
   var votesByRec = {};
   votes.forEach(function (v) { (votesByRec[v.recordId] = votesByRec[v.recordId] || []).push(v); });
   var per = {};
-  members.forEach(function (n) { per[n] = { name: n, fee: 0, leaveFeeRaw: 0, monthlyLeaveUsed: 0, halfLeaveUsed: 0, records: [] }; });
+  members.forEach(function (n) { per[n] = { name: n, fee: 0, lateFee: 0, noShowFee: 0, noShowCount: 0, leaveFeeRaw: 0, monthlyLeaveUsed: 0, halfLeaveUsed: 0, records: [] }; });
 
   records.forEach(function (r) {
     if (r.date.slice(0, 7) !== month) return;
     if (!per[r.name]) return;
     var eff = lfEffectiveRecord_(r, votesByRec);
-    if (r.status === '유효') per[r.name].fee += eff.fee;
+    if (r.status === '유효') { per[r.name].fee += eff.fee; per[r.name].lateFee += eff.fee; }
+  });
+  (noShows || []).forEach(function (ns) {
+    if (!per[ns.name]) return;
+    per[ns.name].noShowFee += ns.fee;
+    per[ns.name].noShowCount += 1;
+    per[ns.name].fee += ns.fee;
   });
   leaves.forEach(function (l) {
     if (l.date.slice(0, 7) !== month) return;
@@ -897,7 +976,7 @@ function lfComputeSummary_(month, settings, records, votes, leaves, members) {
     var p = per[n];
     var diff = Math.round(perPerson - p.fee + p.allowance);
     sumDiff += diff;
-    rows.push({ name: n, fee: p.fee, allowance: p.allowance, monthlyLeaveUsed: p.monthlyLeaveUsed, halfLeaveUsed: p.halfLeaveUsed, perPerson: perPerson, diff: diff });
+    rows.push({ name: n, fee: p.fee, lateFee: p.lateFee, noShowFee: p.noShowFee, noShowCount: p.noShowCount, allowance: p.allowance, monthlyLeaveUsed: p.monthlyLeaveUsed, halfLeaveUsed: p.halfLeaveUsed, perPerson: perPerson, diff: diff });
   });
   // 반올림 잔차 보정(합계 0)
   if (sumDiff !== 0 && rows.length) {
@@ -914,7 +993,10 @@ function lfRebuildMonthlySummary_(month) {
   var records = lfReadRecords_(ss);
   var votes = lfReadVotes_(ss);
   var leaves = lfReadLeaves_(ss);
-  var sum = lfComputeSummary_(month, settings, records, votes, leaves, LF_MEMBERS);
+  var fixedOffs = lfReadFixedOff_(ss);
+  var assignments = lfReadAssignments_(ss);
+  var noShows = lfComputeNoShows_(month, settings, assignments, records, leaves, fixedOffs, lfTodayStr_());
+  var sum = lfComputeSummary_(month, settings, records, votes, leaves, LF_MEMBERS, noShows);
   var sh = ss.getSheetByName(LF_TAB.summary);
   var yymm = sum.yymm;
   var rows = lfReadTable_(sh);
@@ -945,6 +1027,7 @@ function lfGetState_(name, p) {
   var allLeaves = lfReadLeaves_(ss);
   var fixedOffs = lfReadFixedOff_(ss);
   var feeBands = lfReadFeeBands_(ss);
+  var noShows = lfComputeNoShows_(month, settings, assignments, allRecords, allLeaves, fixedOffs, today);
 
   var monthRecords = allRecords.filter(function (r) { return r.date.slice(0, 7) === month; });
   var monthLeaves = allLeaves.filter(function (l) { return l.date.slice(0, 7) === month; });
@@ -973,7 +1056,7 @@ function lfGetState_(name, p) {
   });
   recordsOut.sort(function (a, b) { return (a.date + a.time) < (b.date + b.time) ? 1 : -1; });
 
-  var summary = lfComputeSummary_(month, settings, allRecords, allVotes, allLeaves, LF_MEMBERS);
+  var summary = lfComputeSummary_(month, settings, allRecords, allVotes, allLeaves, LF_MEMBERS, noShows);
   // 이번 달 기록별 상태 매핑용
   summary = {
     month: summary.month, yymm: summary.yymm, rows: summary.rows, totalFee: summary.totalFee,
@@ -990,6 +1073,9 @@ function lfGetState_(name, p) {
   });
 
   var calendar = lfBuildCalendar_(month, assignments, allLeaves, LF_MEMBERS, fixedOffs);
+  var nsByDate = {};
+  noShows.forEach(function (nss) { (nsByDate[nss.date] = nsByDate[nss.date] || []).push(nss); });
+  calendar.forEach(function (c) { c.noShows = nsByDate[c.date] || []; });
 
   var week = lfWeekAssignFor_(assignments, today);
   var curWeek = week ? { start: week.start, end: week.end, owner: week.owner, owners: week.owners } : null;
@@ -1023,6 +1109,7 @@ function lfGetState_(name, p) {
     leaves: monthLeaves.map(function (l) { return { id: l.id, date: l.date, name: l.name, type: l.type, reason: l.reason, by: l.by, at: l.at }; }),
     calendar: calendar,
     records: recordsOut,
+    noShows: noShows,
     summary: summary,
     allTime: allTime,
     currentWeek: curWeek,
@@ -1313,6 +1400,7 @@ function lfSaveSettings_(name, p) {
   var s = p.settings || {};
   var ss = lfGetSs_();
   var sh = ss.getSheetByName(LF_TAB.settings);
+  lfEnsureSettingRows_(sh);
   var rows = lfReadTable_(sh);
   var byCode = {};
   rows.forEach(function (r, i) { byCode[lfS_(r[0])] = i + 2; });
@@ -1321,14 +1409,18 @@ function lfSaveSettings_(name, p) {
   LF_SETTING_DEFS.forEach(function (d) { var v0 = byCode[d.code] ? rows[byCode[d.code] - 2][2] : d.value; if (v0 instanceof Date) v0 = Utilities.formatDate(v0, LF_TZ, 'HH:mm'); next[d.code] = lfS_(v0); });
 
   if ('generalTime' in s) {
-    if (!lfIsHM_(s.generalTime)) return { ok: false, code: 'BAD_TIME', message: '일반 기준시간은 HH:MM 형식(예 10:00)으로 넣어 주세요.' };
+    if (!lfIsHM_(s.generalTime)) return { ok: false, code: 'BAD_TIME', message: '일반 기준시간은 HH:MM 형식(예 10:30)으로 넣어 주세요.' };
     next.generalTime = lfS_(s.generalTime);
   }
   if ('closingTime' in s) {
-    if (!lfIsHM_(s.closingTime)) return { ok: false, code: 'BAD_TIME', message: '마감 기준시간은 HH:MM 형식(예 14:00)으로 넣어 주세요.' };
+    if (!lfIsHM_(s.closingTime)) return { ok: false, code: 'BAD_TIME', message: '마감 기준시간은 HH:MM 형식(예 11:30)으로 넣어 주세요.' };
     next.closingTime = lfS_(s.closingTime);
   }
-  ['lateFeePerCase', 'lateFeePerMin', 'monthlyLeaveAllowance'].forEach(function (k) {
+  if ('noShowApplyFrom' in s) {
+    if (!lfIsDate_(s.noShowApplyFrom)) return { ok: false, code: 'BAD_DATE', message: '미입력 벌금 적용 시작일은 YYYY-MM-DD 형식으로 넣어 주세요.' };
+    next.noShowApplyFrom = lfFmtDate_(s.noShowApplyFrom);
+  }
+  ['lateFeePerCase', 'lateFeePerMin', 'monthlyLeaveAllowance', 'noShowFeeGeneral', 'noShowFeeClosing'].forEach(function (k) {
     if (k in s) {
       var n = Math.round(lfN_(s[k]));
       if (n < 0) n = 0;
@@ -1458,7 +1550,11 @@ function lfGetDay_(name, p) {
     };
   });
   recordsOut.sort(function (a, b) { return (a.time || '') < (b.time || '') ? 1 : -1; });
-  return { ok: true, date: date, today: lfTodayStr_(), plan: plan, records: recordsOut };
+  var todayStr = lfTodayStr_();
+  var settings = lfSettingsObj_(lfReadSettings_(ss).map);
+  var dayNoShows = lfComputeNoShows_(date.slice(0, 7), settings, assignments, allRecords, allLeaves, fixedOffs, todayStr)
+    .filter(function (x) { return x.date === date; });
+  return { ok: true, date: date, today: todayStr, plan: plan, records: recordsOut, noShows: dayNoShows };
 }
 
 /* ── 고정휴무 (관리자) ──────────────────────────────────── */
@@ -1596,7 +1692,8 @@ function lfSyncToGongyong_(yymm, dryRun, by) {
 
   var ss = lfGetSs_();
   var settings = lfSettingsObj_(lfReadSettings_(ss).map);
-  var sum = lfComputeSummary_(month, settings, lfReadRecords_(ss), lfReadVotes_(ss), lfReadLeaves_(ss), LF_MEMBERS);
+  var noShows = lfComputeNoShows_(month, settings, lfReadAssignments_(ss), lfReadRecords_(ss), lfReadLeaves_(ss), lfReadFixedOff_(ss), lfTodayStr_());
+  var sum = lfComputeSummary_(month, settings, lfReadRecords_(ss), lfReadVotes_(ss), lfReadLeaves_(ss), LF_MEMBERS, noShows);
 
   var maxRow = Math.min(Math.max(sh.getLastRow(), 40), 80);
   var colB = sh.getRange(1, 2, maxRow, 1).getValues();
@@ -1786,12 +1883,48 @@ function devWipeTestData() {
   if (lastF >= 2) fo.getRange(2, 1, lastF - 1, fo.getLastColumn()).clearContent();
   var forows = LF_DEFAULT_FIXED_OFF.map(function (f) { return [f.name, f.dow, '', now]; });
   fo.getRange(2, 1, forows.length, 4).setValues(forows);
-  // 지각비구간 초기화(빈 상태)
+  // 지각비구간: 실제 초기값(정승우님 확정 10개 구간)으로 복원
   var fb = ss.getSheetByName(LF_TAB.feeBands);
   var lastB = fb.getLastRow();
   if (lastB >= 2) fb.getRange(2, 1, lastB - 1, fb.getLastColumn()).clearContent();
+  var brows = LF_DEFAULT_FEE_BANDS.map(function (b) { return [b.id, b.half, b.start, b.end, b.amount, b.memo, '초기세팅', now]; });
+  fb.getRange(2, 1, brows.length, 8).setValues(brows);
   PropertiesService.getScriptProperties().deleteProperty(LF_PROP_LASTSYNC);
   Logger.log('devWipeTestData 완료');
+}
+
+/** 검증용: 지각비 구간 경계값 테스트 (편집기 전용 — 로그에 결과 출력) */
+function devTestFeeBands() {
+  var ss = lfGetSs_();
+  var settings = lfSettingsObj_(lfReadSettings_(ss).map);
+  var bands = lfReadFeeBands_(ss);
+  var cases = [
+    ['일반', '10:29'], ['일반', '10:30'], ['일반', '11:29'], ['일반', '11:30'], ['일반', '12:29'], ['일반', '12:30'],
+    ['일반', '13:29'], ['일반', '13:30'], ['일반', '16:29'], ['일반', '16:30'], ['일반', '23:59'],
+    ['마감', '11:29'], ['마감', '11:30'], ['마감', '12:29'], ['마감', '12:30'], ['마감', '13:29'], ['마감', '13:30'],
+    ['마감', '14:29'], ['마감', '14:30'], ['마감', '17:29'], ['마감', '17:30'], ['마감', '23:59']
+  ];
+  var lines = [];
+  cases.forEach(function (c) {
+    var half = c[0], hm = c[1];
+    var base = half === '마감' ? settings.closingTime : settings.generalTime;
+    var lateMin = Math.max(0, lfHmToMin_(hm) - lfHmToMin_(base));
+    var r = lfCalcLateFee_(settings, bands, half, hm, lateMin);
+    lines.push(half + ' ' + hm + ' → ' + r.fee + '원' + (r.band ? ' [' + r.band.start + '~' + r.band.end + ']' : ' [기본단가]'));
+  });
+  Logger.log('settings general=' + settings.generalTime + ' closing=' + settings.closingTime + ' noShow=' + settings.noShowFeeGeneral + '/' + settings.noShowFeeClosing + ' from=' + settings.noShowApplyFrom);
+  Logger.log('FEE_TEST\n' + lines.join('\n'));
+  return lines;
+}
+
+/** 검증용: 미입력 벌금 현황 (편집기 전용 — 로그 출력) */
+function devTestNoShow(month) {
+  var ss = lfGetSs_();
+  var settings = lfSettingsObj_(lfReadSettings_(ss).map);
+  var m = month || lfTodayStr_().slice(0, 7);
+  var ns = lfComputeNoShows_(m, settings, lfReadAssignments_(ss), lfReadRecords_(ss), lfReadLeaves_(ss), lfReadFixedOff_(ss), lfTodayStr_());
+  Logger.log('NOSHOW(' + m + ') ' + JSON.stringify(ns));
+  return ns;
 }
 
 /** 검증용: 현재 설정/요약 상태 로그 */
