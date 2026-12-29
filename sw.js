@@ -1,5 +1,5 @@
-/* 지각비 정산 PWA 서비스 워커 v1 — network-first · 구버전 자동 갱신 */
-var CACHE_NAME = 'latefee-settlement-v1';
+/* 지각비 정산 PWA 서비스 워커 v2 — network-first · 구버전 자동 갱신 */
+var CACHE_NAME = 'latefee-settlement-v2';
 var PRECACHE = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png', './apple-touch-icon.png', './favicon-96.png'];
 
 self.addEventListener('install', function (event) {
