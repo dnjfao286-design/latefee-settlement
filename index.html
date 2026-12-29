@@ -301,7 +301,40 @@
 
     .toast { position: fixed; left: 50%; bottom: 78px; transform: translateX(-50%) translateY(20px); background: #111827; color: #fff; font-size: 12.5px; font-weight: 700; padding: 10px 16px; border-radius: 999px; z-index: 90; opacity: 0; pointer-events: none; transition: all .2s; max-width: 88vw; text-align: center; }
     .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    /* ── v2.1.0: 필수 알림 허용 관문 (전체화면) ── */
+    .push-gate { position: fixed; inset: 0; z-index: 130; background: linear-gradient(180deg, #0F3D2E 0%, #0F3D2E 32%, #14513D 62%, #0F3D2E 100%); display: flex; align-items: center; justify-content: center; padding: 22px 16px calc(22px + env(safe-area-inset-bottom)); overflow-y: auto; }
+    .pg-card { width: 100%; max-width: 420px; background: #fff; border-radius: 26px; padding: 24px 20px 20px; text-align: center; box-shadow: 0 24px 60px rgba(0,0,0,.30); border: 1px solid #E5E7EB; }
+    .pg-logo { width: 70px; height: 70px; border-radius: 18px; object-fit: cover; border: 2px solid var(--green); box-shadow: 0 10px 24px rgba(15,61,46,.22); }
+    .pg-ic { font-size: 38px; line-height: 1; margin-top: 10px; }
+    .pg-title { font-size: 20px; font-weight: 900; color: var(--green); letter-spacing: -.4px; line-height: 1.35; margin-top: 6px; }
+    .pg-desc { font-size: 13px; color: var(--ink2); font-weight: 600; margin-top: 10px; line-height: 1.6; }
+    .pg-desc b { color: var(--green); }
+    .pg-steps { margin: 12px 0 0; padding: 11px 14px; background: #F9FAFB; border: 1px solid var(--line); border-radius: 14px; text-align: left; font-size: 12.5px; color: var(--ink2); font-weight: 600; line-height: 1.65; }
+    .pg-steps li { margin-left: 16px; }
+    .pg-btn { width: 100%; height: 52px; border: 0; border-radius: 15px; background: var(--green); color: #fff; font-size: 16px; font-weight: 900; margin-top: 16px; }
+    .pg-btn:active { background: var(--green2); }
+    .pg-btn:disabled { opacity: .55; }
+    .pg-err { color: var(--red); font-size: 12.5px; font-weight: 700; margin-top: 10px; line-height: 1.5; }
+    .pg-note { font-size: 11.5px; color: var(--muted); margin-top: 12px; line-height: 1.55; }
+    .pg-user { display: inline-block; margin-top: 8px; padding: 4px 10px; border-radius: 999px; background: var(--green-l); color: var(--green); font-size: 11.5px; font-weight: 800; }
   </style>
+  <script src="https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.page.js" defer></script>
+  <script>
+    /* v2.1.0: 지각비 정산 OneSignal 웹 푸시 — 워커 경로 push/onesignal/ (OneSignal.login 절대 호출 안 함 · 태그만 사용) */
+    window.OneSignalDeferred = window.OneSignalDeferred || [];
+    OneSignalDeferred.push(async function (OneSignal) {
+      try {
+        await OneSignal.init({
+          appId: 'dbaf1f37-27d4-4ed2-9366-93d201be9c8b',
+          serviceWorkerOverrideForTypical: true,
+          path: '/',
+          serviceWorkerParam: { scope: '/latefee-settlement/push/onesignal/' },
+          serviceWorkerPath: 'latefee-settlement/push/onesignal/OneSignalSDKWorker.js'
+        });
+      } catch (e) {}
+    });
+  </script>
 </head>
 <body>
   <!-- 로그인 화면 -->
@@ -340,6 +373,9 @@
     </nav>
   </div>
 
+  <!-- v2.1.0: 필수 알림 허용 관문 (로그인 후 · 알림 권한 granted + 구독 optedIn 전까지 메인 앱 차단) -->
+  <div id="pushGate" class="push-gate" hidden><div class="pg-card" id="pgCard"></div></div>
+
   <div id="sheetWrap" class="sheet-wrap" hidden>
     <div class="sheet-back" onclick="closeSheet()"></div>
     <div class="sheet" id="sheet"><div id="sheetBody"></div></div>
@@ -355,8 +391,8 @@
 
   <script>
     var API_URL = 'https://script.google.com/macros/s/AKfycbwdKV9rTAUFD2zu4jxgaWONlx8VwCyyQp88kbyq4XY1tgOZICWfzKVT8IhiVV73oFJxTg/exec';
-    var BUILD_ID = 'latefee-settlement-v2';
-    var APP_VERSION = '2.0.0';
+    var BUILD_ID = 'latefee-settlement-v3';
+    var APP_VERSION = '2.1.0';
     var MEMBERS = ['정승우', '이민기', '백두현', '최준수'];
     var ADMIN = '정승우';
     var DOW_NAMES = ['일', '월', '화', '수', '목', '금', '토'];
@@ -426,6 +462,8 @@
       return out;
     }
     function dateDow(ds) { return new Date(ds + 'T00:00:00').getDay(); }
+    /* v2.1.0: 방식 표시 — 배달중 자동출근 기록은 '자동'으로 보여 준다 */
+    function kindLabel(k) { return k === 'AUTO_DELIVERING' ? '자동' : (k || ''); }
 
     /* ── 안드로이드 뒤로가기: 모달/라이트박스/다른 탭에서 앱이 꺼지지 않게 ── */
     function histPush() { try { history.pushState({ lf: 1 }, ''); } catch (e) {} }
@@ -559,18 +597,23 @@
       state.tab = 'calendar'; state.dayCache = {}; state.dayLoading = {}; state.photoCache = {};
       try { localStorage.setItem('lf_token', token); localStorage.setItem('lf_name', name); } catch (e) {}
       showApp();
+      syncPushIdentity(); refreshPushGate();
       render();
       loadState('');
       try { history.replaceState({ lf: 0 }, ''); } catch (e) {}
       histPush();
     }
     function resetToLogin(msg) {
+      var prevName = state.name || pushTagName;
+      if (prevName) removePushIdentity(prevName);
+      pushTagName = '';
       state.loggedIn = false; state.token = ''; state.data = null;
       clearSheetState(); hideLightbox();
       state.dayCache = {}; state.photoCache = {}; state.todayDate = '';
       try { localStorage.removeItem('lf_token'); localStorage.removeItem('lf_name'); } catch (e) {}
       state.login = { step: 'name', name: '', err: msg || '', busy: false };
       showLogin();
+      refreshPushGate();
     }
     function logoutClick() {
       if (!confirm('로그아웃할까요?')) return;
@@ -660,6 +703,7 @@
       else v.innerHTML = renderCalendar();
       if (state.loading) v.innerHTML = '<div class="loading">불러오는 중…</div>' + v.innerHTML;
       hydratePhotos();
+      refreshPushGate();
     }
     function renderNav() {
       var tabs = [
@@ -714,7 +758,7 @@
         + '<button type="button" class="tc-btn gray" onclick="openLeaveSheet()">📅 휴무·월차</button>'
         + '</div>';
       if (myToday) {
-        h += '<div class="today-mine"><span>✓ 오늘 내 인증: ' + esc(myToday.kind) + ' ' + esc(myToday.time.slice(0, 5)) + ' · ' + effShort(myToday) + '</span>'
+        h += '<div class="today-mine"><span>✓ 오늘 내 인증: ' + esc(kindLabel(myToday.kind)) + ' ' + esc(myToday.time.slice(0, 5)) + ' · ' + effShort(myToday) + '</span>'
           + '<button type="button" class="mini" onclick="cancelRecord(\'' + myToday.id + '\')">취소</button></div>';
       }
       h += '</div>';
@@ -861,11 +905,11 @@
       if (rec.hasPhoto) {
         h += '<div class="tthumb-wrap" onclick="openLightbox(\'' + rec.id + '\',\'' + esc(rec.name) + '\',\'' + esc(rec.time.slice(0, 5)) + '\')"><img class="tthumb" data-photo="' + rec.id + '" alt="출근 사진"><span class="tzoom">⤢</span></div>';
       } else {
-        h += '<div class="tthumb-wrap memo"><span class="temoji">📝</span></div>';
+        h += '<div class="tthumb-wrap memo"><span class="temoji">' + (rec.kind === 'AUTO_DELIVERING' ? '🛵' : '📝') + '</span></div>';
       }
       h += '<div class="tinfo">';
-      h += '<div class="tline">업로드 <b>' + esc(rec.time.slice(0, 5)) + '</b> · 기준 ' + esc(rec.baseTime) + '</div>';
-      h += '<div class="tline">' + (rec.lateMin > 0 ? '지각 <b>' + rec.lateMin + '분</b>' : '정상 출근') + (rec.bandLabel ? ' · 구간 ' + esc(rec.bandLabel) : '') + '</div>';
+      h += '<div class="tline">' + (rec.kind === 'AUTO_DELIVERING' ? '자동기록' : '업로드') + ' <b>' + esc(rec.time.slice(0, 5)) + '</b> · 기준 ' + esc(rec.baseTime) + '</div>';
+      h += '<div class="tline">' + (rec.lateMin > 0 ? '지각 <b>' + rec.lateMin + '분</b>' : '정상 출근') + (rec.bandLabel ? (rec.bandLabel.indexOf('휴무일') === 0 ? ' · ' + esc(rec.bandLabel) : ' · 구간 ' + esc(rec.bandLabel)) : '') + '</div>';
       if (rec.memo) h += '<div class="tmemoline">' + esc(rec.memo) + '</div>';
       h += '</div></div>';
       if (rec.kind === '메모') h += votesHtml(rec);
@@ -975,7 +1019,7 @@
           var txt = r.time.slice(0, 5) + ' · ' + esc(r.eff.status) + (r.eff.fee > 0 ? ' ' + won(r.eff.fee) : '');
           if (r.kind === '메모') txt += ' · 인정 ' + r.eff.inCount + '/3';
           h += '<div class="rec-row" onclick="openDay(\'' + r.date + '\')">'
-            + '<div class="rr-l"><b>' + shortDate(r.date) + '</b> ' + esc(r.name) + '<span class="kind">' + esc(r.kind) + '</span></div>'
+            + '<div class="rr-l"><b>' + shortDate(r.date) + '</b> ' + esc(r.name) + '<span class="kind">' + esc(kindLabel(r.kind)) + '</span></div>'
             + '<div class="rr-r"><span class="badge ' + bcls + '">' + txt + '</span></div></div>';
         });
       }
@@ -1384,7 +1428,7 @@
     function recCard(r) {
       var bcls = r.eff.fee > 0 ? 'late' : (r.eff.status === '정상' ? 'ok' : 'gray');
       var h = '<div class="rec">';
-      h += '<div class="rec-top"><b>' + esc(r.name) + '</b><span class="kind">' + esc(r.kind) + '</span>'
+      h += '<div class="rec-top"><b>' + esc(r.name) + '</b><span class="kind">' + esc(kindLabel(r.kind)) + '</span>'
         + '<span class="badge ' + bcls + '">' + esc(r.eff.status) + (r.eff.fee > 0 ? ' · ' + won(r.eff.fee) : '') + '</span></div>';
       h += '<div class="rec-meta">업로드 ' + esc(r.time) + ' · 기준 ' + esc(r.baseTime) + (r.lateMin > 0 ? ' · 지각 ' + r.lateMin + '분' : ' · 정상') + (r.bandLabel ? ' · 구간 ' + esc(r.bandLabel) : '') + '</div>';
       if (r.memo) h += '<div class="rec-memo">' + esc(r.memo) + '</div>';
@@ -1750,6 +1794,215 @@
       }
     }
 
+    /* ── v2.1.0: OneSignal 웹 푸시 — 필수 알림 허용 관문 ──
+     *  로그인 후 OneSignal 웹 푸시 권한이 granted 이고 구독(optedIn) 완료되기 전까지
+     *  전체화면 관문(#pushGate)으로 메인 앱(달력·출근·내역·관리자) 진입을 막는다.
+     *  ※ OneSignal.login()/logout() 호출 금지 — 팀어택 기사용/관리자용 external_id 를 덮어쓰지 않도록
+     *     본인 이름 태그(latefee_user_{이름해시} = "1")만 addTag/removeTag 로 관리한다.
+     */
+    var pushSt = { sdk: false, perm: 'default', optedIn: false, subId: '', busy: false, error: '', timedOut: false };
+    var pushSdkTimer = null, pushBusyTimer = null, pushTagName = '', osRef = null;
+
+    function withOneSignal(fn) {
+      if (!window.OneSignalDeferred) return false;
+      window.OneSignalDeferred.push(function (OneSignal) { try { fn(OneSignal); } catch (e) {} });
+      return true;
+    }
+    function isIosDevice() { return /iphone|ipad|ipod/i.test(navigator.userAgent || ''); }
+    function isStandalonePwa() { try { return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true; } catch (e) { return false; } }
+    function browserPushPerm() {
+      try {
+        if (!('Notification' in window)) return 'unsupported';
+        if (!('serviceWorker' in navigator) || !('PushManager' in window)) return 'unsupported';
+        if (isIosDevice() && !isStandalonePwa()) return 'unsupported';
+        return window.Notification.permission || 'default';
+      } catch (e) { return 'unsupported'; }
+    }
+    function isPushSubscribed() { return pushSt.perm === 'granted' && !!pushSt.optedIn; }
+    function pushSleep(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
+    /* 서버(riderLatefeeTagKey_)·팀어택과 같은 규칙: djb2 32bit → base36 */
+    function latefeeTagKey(name) {
+      var s = String(name == null ? '' : name);
+      var h = 5381;
+      for (var i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+      return 'latefee_user_' + h.toString(36);
+    }
+    function syncPushIdentity() {
+      var nm = state.name;
+      if (!nm) return;
+      if (pushTagName && pushTagName !== nm) removePushIdentity(pushTagName);
+      pushTagName = nm;
+      withOneSignal(function (OneSignal) {
+        try {
+          var tags = {}; tags[latefeeTagKey(nm)] = '1';
+          if (OneSignal.User && OneSignal.User.addTags) OneSignal.User.addTags(tags);
+          else if (OneSignal.User && OneSignal.User.addTag) OneSignal.User.addTag(latefeeTagKey(nm), '1');
+        } catch (e) {}
+      });
+    }
+    function removePushIdentity(nm) {
+      if (!nm) return;
+      withOneSignal(function (OneSignal) {
+        try { if (OneSignal.User && OneSignal.User.removeTags) OneSignal.User.removeTags([latefeeTagKey(nm)]); } catch (e) {}
+      });
+    }
+    function readPushSubNow(OneSignal) {
+      osRef = OneSignal || osRef;
+      try {
+        var ps = OneSignal && OneSignal.User && OneSignal.User.PushSubscription;
+        if (ps) { pushSt.optedIn = !!ps.optedIn; pushSt.subId = ps.id || ''; }
+      } catch (e) {}
+      pushSt.perm = browserPushPerm();
+    }
+    function readPushFromSdk(OneSignal) {
+      osRef = OneSignal;
+      pushSt.sdk = true; pushSt.timedOut = false;
+      readPushSubNow(OneSignal);
+      if (isPushSubscribed()) syncPushIdentity();
+      refreshPushGate();
+    }
+    function syncPushState() {
+      pushSt.perm = browserPushPerm();
+      if (osRef) readPushFromSdk(osRef); else refreshPushGate();
+    }
+    function initPushSdk() {
+      pushSt.perm = browserPushPerm();
+      // 설정을 바꾸고 돌아왔을 때 자동으로 권한을 다시 확인 (denied → 허용 반영)
+      window.addEventListener('focus', syncPushState);
+      window.addEventListener('pageshow', syncPushState);
+      document.addEventListener('visibilitychange', function () { if (!document.hidden) syncPushState(); });
+      if (!window.OneSignalDeferred) { pushSt.timedOut = true; return; }
+      pushSdkTimer = setTimeout(function () { if (!pushSt.sdk) { pushSt.timedOut = true; refreshPushGate(); } }, 12000);
+      withOneSignal(function (OneSignal) {
+        try { clearTimeout(pushSdkTimer); } catch (e) {}
+        try {
+          if (OneSignal.Notifications && OneSignal.Notifications.addEventListener) {
+            OneSignal.Notifications.addEventListener('permissionChange', function () { pushSt.perm = browserPushPerm(); readPushFromSdk(OneSignal); });
+          }
+          if (OneSignal.User && OneSignal.User.PushSubscription && OneSignal.User.PushSubscription.addEventListener) {
+            OneSignal.User.PushSubscription.addEventListener('change', function () { readPushFromSdk(OneSignal); });
+          }
+        } catch (e) {}
+        readPushFromSdk(OneSignal);
+      });
+    }
+    function renderPushGateHtml() {
+      var perm = browserPushPerm();
+      var userLbl = state.name ? '<div class="pg-user">' + esc(state.name) + '님</div>' : '';
+      var head = '<img src="./icon-192.png" class="pg-logo" alt="지각비 정산">' + userLbl;
+      var h = '';
+      if (perm === 'unsupported') {
+        h += '<div class="pg-ic">📱</div><div class="pg-title">알림을 지원하지 않는 환경이에요</div>';
+        h += '<div class="pg-desc">크롬(안드로이드) 또는 사파리(홈 화면 추가)로 열어 주세요.</div>';
+        h += '<div class="pg-steps"><ol>';
+        if (isIosDevice() && !isStandalonePwa()) {
+          h += '<li>사파리 공유 버튼(□↑) → <b>홈 화면에 추가</b></li>';
+          h += '<li>홈 화면의 <b>지각비 정산</b> 아이콘으로 다시 열기</li>';
+          h += '<li>알림 허용 후 아래 <b>권한 다시 확인</b> 누르기</li>';
+        } else {
+          h += '<li>카톡·인앱 브라우저 말고 <b>크롬</b>으로 열기</li>';
+          h += '<li><b>dnjfao286-design.github.io/latefee-settlement/</b></li>';
+          h += '<li>알림 허용 후 <b>권한 다시 확인</b> 누르기</li>';
+        }
+        h += '</ol></div>';
+        h += '<button type="button" class="pg-btn" onclick="requestPushPermission()">권한 다시 확인</button>';
+        h += '<div class="pg-note">배달중 자동 출근 완료 알림을 받으려면 알림 허용이 꼭 필요해요.</div>';
+        return head + h;
+      }
+      if (perm === 'denied') {
+        h += '<div class="pg-ic">🔕</div><div class="pg-title">알림이 차단되어 있어요</div>';
+        h += '<div class="pg-desc">브라우저 설정에서 이 사이트 알림을 <b>허용</b>으로 바꿔야 이용할 수 있어요.</div>';
+        h += '<div class="pg-steps"><ol>' +
+             '<li>주소창 왼쪽 <b>🔒/ⓘ</b> 아이콘 → <b>권한</b> → <b>알림</b> → <b>허용</b></li>' +
+             '<li>또는 크롬 <b>설정 → 사이트 설정 → 알림 → dnjfao286-design.github.io → 허용</b></li>' +
+             '<li>홈 화면 앱이면 <b>휴대폰 설정 → 앱 → 크롬 → 알림</b>도 함께 켜져 있어야 해요</li></ol></div>';
+        h += '<button type="button" class="pg-btn" onclick="requestPushPermission()">권한 다시 확인</button>';
+        h += '<div class="pg-note">허용으로 바꾸고 이 화면으로 돌아오면 자동으로 다시 확인해요.</div>';
+        return head + h;
+      }
+      if (perm === 'granted' && !pushSt.optedIn) {
+        h += '<div class="pg-ic">🔔</div><div class="pg-title">알림 구독을 연결해 주세요</div>';
+        var msg = pushSt.busy ? '알림 구독을 연결하는 중…'
+          : (pushSt.timedOut ? '알림 기능을 불러오지 못했어요. 잠시 후 다시 시도해 주세요.'
+            : (!pushSt.sdk ? '알림 상태를 확인하는 중이에요…' : '알림 권한은 허용됐어요. 구독 연결만 한 번 더 눌러 주세요.'));
+        h += '<div class="pg-desc">' + esc(msg) + '</div>';
+        if (pushSt.error) h += '<div class="pg-err">' + esc(pushSt.error) + '</div>';
+        if (pushSt.sdk || pushSt.timedOut || pushSt.busy) {
+          h += '<button type="button" class="pg-btn" onclick="requestPushPermission()"' + (pushSt.busy ? ' disabled' : '') + '>' + (pushSt.busy ? '연결 중…' : '알림 구독 연결') + '</button>';
+        }
+        h += '<div class="pg-note">알림을 켜야 배달중 자동 출근 완료 알림을 받을 수 있어요.</div>';
+        return head + h;
+      }
+      h += '<div class="pg-ic">🔔</div><div class="pg-title">알림을 켜야 이용할 수 있어요</div>';
+      h += '<div class="pg-desc">배달중 자동 출근 완료 알림을 받으려면 알림 허용이 필수예요.</div>';
+      if (pushSt.error) h += '<div class="pg-err">' + esc(pushSt.error) + '</div>';
+      h += '<button type="button" class="pg-btn" onclick="requestPushPermission()"' + (pushSt.busy ? ' disabled' : '') + '>' + (pushSt.busy ? '켜는 중…' : '알림 켜기') + '</button>';
+      h += '<div class="pg-note">한 번만 켜면 배달중으로 바뀔 때 출근이 자동 입력되고, 완료 알림이 이 기기로 와요.</div>';
+      return head + h;
+    }
+    function refreshPushGate() {
+      var el = $('pushGate');
+      if (!el) return;
+      if (!state.loggedIn) { el.hidden = true; return; }
+      if (isPushSubscribed()) {
+        el.hidden = true;
+        if (pushTagName !== state.name) syncPushIdentity();
+        return;
+      }
+      $('pgCard').innerHTML = renderPushGateHtml();
+      el.hidden = false;
+    }
+    function requestPushPermission() {
+      if (pushSt.busy) return;
+      pushSt.perm = browserPushPerm();
+      if (pushSt.perm === 'denied') { pushSt.error = ''; refreshPushGate(); toast('알림이 차단되어 있어요. 브라우저 설정에서 이 사이트 알림을 허용으로 바꿔 주세요.', 3200); return; }
+      if (pushSt.perm === 'unsupported') { refreshPushGate(); toast('크롬(안드로이드) 또는 사파리(홈 화면 추가)로 열어 주세요.', 3200); return; }
+      if (!window.OneSignalDeferred) { pushSt.timedOut = true; pushSt.error = '알림 기능을 불러오지 못했어요. 잠시 후 다시 시도해 주세요.'; refreshPushGate(); return; }
+      pushSt.busy = true; pushSt.error = '';
+      refreshPushGate();
+      try { clearTimeout(pushBusyTimer); } catch (e) {}
+      pushBusyTimer = setTimeout(function () {
+        if (!pushSt.busy) return;
+        pushSt.busy = false; pushSt.timedOut = true;
+        pushSt.error = '알림 서버 응답이 없어요. 잠시 후 다시 시도해 주세요.';
+        refreshPushGate();
+      }, 25000);
+      withOneSignal(async function (OneSignal) {
+        var errMsg = '';
+        try {
+          readPushSubNow(OneSignal);
+          if (browserPushPerm() === 'default' || !pushSt.optedIn) {
+            try { await OneSignal.Notifications.requestPermission(); } catch (e) { errMsg = String((e && e.message) || e); }
+          }
+          readPushSubNow(OneSignal);
+          if (pushSt.perm === 'granted' && !pushSt.optedIn) {
+            try { if (OneSignal.User && OneSignal.User.PushSubscription && OneSignal.User.PushSubscription.optIn) await OneSignal.User.PushSubscription.optIn(); } catch (e) { if (!errMsg) errMsg = String((e && e.message) || e); }
+            for (var i = 0; i < 12 && !pushSt.optedIn; i++) { await pushSleep(400); readPushSubNow(OneSignal); }
+          }
+          try { clearTimeout(pushBusyTimer); } catch (e) {}
+          pushSt.busy = false;
+          readPushSubNow(OneSignal);
+          if (isPushSubscribed()) {
+            pushSt.error = ''; syncPushIdentity(); refreshPushGate();
+            toast('알림 설정 완료! 이제 이용할 수 있어요.');
+          } else if (pushSt.perm === 'denied') {
+            pushSt.error = ''; refreshPushGate();
+            toast('알림이 차단되어 있어요. 브라우저 설정에서 허용으로 바꿔 주세요.', 3200);
+          } else if (pushSt.perm === 'default') {
+            pushSt.error = '알림 권한을 허용해야 이용할 수 있어요.'; refreshPushGate();
+          } else if (pushSt.perm === 'granted') {
+            pushSt.error = '알림 권한은 켜져 있지만 구독 연결에 실패했어요.' + (errMsg ? ' (' + errMsg + ')' : '') + ' 잠시 후 [알림 구독 연결]을 다시 눌러 주세요.';
+            refreshPushGate();
+          } else { refreshPushGate(); }
+        } catch (e) {
+          try { clearTimeout(pushBusyTimer); } catch (e2) {}
+          pushSt.busy = false; readPushSubNow(OneSignal);
+          if (isPushSubscribed()) { pushSt.error = ''; syncPushIdentity(); refreshPushGate(); return; }
+          pushSt.error = '알림 설정 오류: ' + String((e && e.message) || e); refreshPushGate();
+        }
+      });
+    }
+
     /* ── 자동 새로고침 (version.json no-store) ── */
     function checkAppVersion(force) {
       var now = Date.now();
@@ -1804,6 +2057,7 @@
         toast('📲 앱 설치 완료! 홈 화면 아이콘으로 바로 열 수 있어요.', 3600);
       });
       initServiceWorker();
+      initPushSdk();
       var tk = '';
       try { tk = localStorage.getItem('lf_token') || ''; } catch (e) {}
       if (tk) {
@@ -1811,6 +2065,7 @@
         try { nm = localStorage.getItem('lf_name') || ''; } catch (e2) {}
         state.token = tk; state.name = nm; state.isAdmin = nm === ADMIN; state.loggedIn = true; state.loading = true;
         showApp();
+        syncPushIdentity(); refreshPushGate();
         render();
         loadState('');
         try { history.replaceState({ lf: 0 }, ''); } catch (e3) {}

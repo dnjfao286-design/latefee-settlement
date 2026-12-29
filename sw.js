@@ -1,5 +1,6 @@
-/* 지각비 정산 PWA 서비스 워커 v2 — network-first · 구버전 자동 갱신 */
-var CACHE_NAME = 'latefee-settlement-v2';
+/* 지각비 정산 PWA 서비스 워커 v3 (v2.1.0) — network-first · 구버전 자동 갱신 · OneSignal 경로 보호 */
+var CACHE_NAME = 'latefee-settlement-v3';
+var CACHE_PREFIX = 'latefee-settlement-';
 var PRECACHE = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png', './apple-touch-icon.png', './favicon-96.png'];
 
 self.addEventListener('install', function (event) {
@@ -17,7 +18,7 @@ self.addEventListener('install', function (event) {
 self.addEventListener('activate', function (event) {
   event.waitUntil(
     caches.keys().then(function (keys) {
-      var olds = keys.filter(function (k) { return k.indexOf('latefee-settlement') === 0 && k !== CACHE_NAME; });
+      var olds = keys.filter(function (k) { return k.indexOf(CACHE_PREFIX) === 0 && k !== CACHE_NAME; });
       return Promise.all(olds.map(function (k) { return caches.delete(k); })).then(function () { return olds.length > 0; });
     }).then(function (hadOld) {
       return self.clients.claim().then(function () { return hadOld; });
@@ -44,7 +45,21 @@ self.addEventListener('fetch', function (event) {
   if (req.method !== 'GET') return;
   var url;
   try { url = new URL(req.url); } catch (e) { return; }
+  // Apps Script API, OneSignal CDN 등 외부 요청은 서비스 워커를 거치지 않는다
   if (url.origin !== self.location.origin) return;
+
+  // v2.1.0: OneSignal 관련 경로는 절대 가로채지 않는다 (푸시 전용 워커 경로 보호)
+  if (url.pathname.toLowerCase().indexOf('onesignal') >= 0) return;
+
+  // version.json 은 절대 캐시하지 않고 항상 네트워크에서 새로 받는다
+  if (/\/version\.json$/.test(url.pathname)) {
+    event.respondWith(
+      fetch(req, { cache: 'no-store' }).catch(function () {
+        return new Response('{"cache":""}', { status: 503, headers: { 'Content-Type': 'application/json' } });
+      })
+    );
+    return;
+  }
 
   if (req.mode === 'navigate' || url.pathname === '/latefee-settlement/' || /\/index\.html$/.test(url.pathname)) {
     event.respondWith(
