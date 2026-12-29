@@ -1827,7 +1827,7 @@ function pushArchiveRealtimeRows_(p) {
 /* ================================================================== */
 
 function adminFmtPhone_(raw) {
-  var d = riderDigitsPhone_(raw);
+  var d = riderFixPhoneDigits_(raw);
   if (d.length === 11) return d.slice(0, 3) + '-' + d.slice(3, 7) + '-' + d.slice(7);
   if (d.length === 10) return d.slice(0, 3) + '-' + d.slice(3, 6) + '-' + d.slice(6);
   return String(raw == null ? '' : raw).trim();
@@ -1843,9 +1843,9 @@ function adminActiveMap_(ss) {
     if (!uid) continue;
     map[uid] = {
       active: riderActiveNorm_(riderCell_(t, r, 'ACTIVE')),
-      updatedAt: String(riderCell_(t, r, 'UPDATED_AT')).trim(),
+      updatedAt: riderNormDateTime_(riderCell_(t, r, 'UPDATED_AT')),
       note: String(riderCell_(t, r, 'NOTE')).trim(),
-      phone: riderDigitsPhone_(riderCell_(t, r, 'PHONE')),
+      phone: riderFixPhoneDigits_(riderCell_(t, r, 'PHONE')),
       name: String(riderCell_(t, r, 'NAME')).trim()
     };
   }
@@ -2054,7 +2054,8 @@ function adminCreateVendorCommand(adminId, pin, data) {
 
     var rec = [cmdId, now, auth.adminId, type, riderName, phone, targetActive, branch, role, note, 'PENDING', now, ''];
     var lr = sh.getLastRow();
-    if (cPhone !== undefined) sh.getRange(lr + 1, cPhone + 1).setNumberFormat('@');
+    // v25b: 시각·전화번호가 숫자/날짜 값으로 바뀌지 않게 행 전체를 텍스트 서식으로 쓰기
+    sh.getRange(lr + 1, 1, 1, VENDOR_CMD_HEADERS.length).setNumberFormat('@');
     sh.getRange(lr + 1, 1, 1, VENDOR_CMD_HEADERS.length).setValues([rec]);
     try { riderCacheBump_(); } catch (eC) {}
 

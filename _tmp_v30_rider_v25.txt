@@ -41,6 +41,7 @@
  *        '벤더_명령큐' 시트 + pullVendorCommands(PENDING 최대 5건, REALTIME_UPLOAD_KEY 인증) /
  *        reportVendorCommand(RUNNING/DONE/FAILED → { ok:true }).
  *        '기사_접속로그' 시트 + getRiderHome 호출 시 같은 기사 10분 이내 중복 스킵 1줄 기록(최대 5,000행, try/catch 격리).
+ *        (v25b: 시트가 시각·전화번호를 날짜/숫자로 바꾸지 않도록 텍스트 서식 '@' 로 쓰고, 읽을 때도 정규화한다.)
  *        캐시 네임스페이스 osv24
  */
 
@@ -1277,6 +1278,13 @@ function riderDigitsPhone_(raw) {
   return s;
 }
 
+/* v25b: 시트가 숫자로 바꿔 버린 휴대폰번호(01000000000 → 1000000000) 앞자리 0 복구 */
+function riderFixPhoneDigits_(raw) {
+  var s = riderDigitsPhone_(raw);
+  if (s.length === 10 && s.indexOf('10') === 0) s = '0' + s;
+  return s;
+}
+
 function riderNormName_(s) {
   return String(s == null ? '' : s).replace(/\s+/g, '');
 }
@@ -1331,7 +1339,12 @@ function riderUpsertActiveStates_(ss, items) {
   for (var i = 0; i < t.rows.length; i++) {
     var src = t.rows[i];
     var rr = [];
-    for (var h = 0; h < H.length; h++) rr.push(src[h] === undefined ? '' : src[h]);
+    for (var h = 0; h < H.length; h++) {
+      var cv = src[h] === undefined ? '' : src[h];
+      if (h === 2) cv = riderFixPhoneDigits_(cv);          // v25b: PHONE
+      if (h === 4) cv = riderNormDateTime_(cv);            // v25b: UPDATED_AT (Date 로 저장된 값 정규화)
+      rr.push(cv);
+    }
     all.push(rr);
   }
   var byUid = {};
@@ -1347,7 +1360,7 @@ function riderUpsertActiveStates_(ss, items) {
     var act = riderActiveNorm_(it.active);
     if (!uid || uid.indexOf('전체') === 0 || !act) continue;
     var nm = String(it.name == null ? '' : it.name).trim();
-    var ph = riderDigitsPhone_(it.phone);
+    var ph = riderFixPhoneDigits_(it.phone);
     var when = String(it.when == null ? '' : it.when).trim() || now;
     var nt = String(it.note == null ? '쿠팡 수집' : it.note).trim();
     var idxRow = byUid[uid];
@@ -1366,6 +1379,8 @@ function riderUpsertActiveStates_(ss, items) {
     changed++;
   }
   if (changed && all.length) {
+    // v25b: 전화번호·날짜가 숫자/날짜 값으로 바뀌지 않게 텍스트 서식으로 쓰기
+    sh.getRange(2, 1, all.length, H.length).setNumberFormat('@');
     sh.getRange(2, 1, all.length, H.length).setValues(all);
   }
   return changed;
@@ -1470,6 +1485,7 @@ function riderLogAccess_(userId, name, eventType, appVer, device) {
       sh.getRange(1, 1, 1, RIDER_ACCESS_LOG_HEADERS.length).setValues([RIDER_ACCESS_LOG_HEADERS]);
     }
     var lr = sh.getLastRow();
+    sh.getRange(lr + 1, 1, 1, RIDER_ACCESS_LOG_HEADERS.length).setNumberFormat('@');
     sh.getRange(lr + 1, 1, 1, RIDER_ACCESS_LOG_HEADERS.length).setValues([[riderNowFull_(), uid, nm, ev, ver, dev]]);
     if (cache) { try { cache.put(lockKey, '1', RIDER_ACCESS_LOG_DEDUP_SEC); } catch (ePut) {} }
     // 최대 5,000행 — 넘으면 오래된 행부터 삭제 (2행부터 excess 행)
@@ -1498,17 +1514,17 @@ function riderVendorCmdRow_(r, i, idx) {
   var cell = function (h) { return idx[h] === undefined ? '' : r[idx[h]]; };
   return {
     id: String(cell('CMD_ID') == null ? '' : cell('CMD_ID')).trim(),
-    createdAt: String(cell('CREATED_AT') == null ? '' : cell('CREATED_AT')).trim(),
+    createdAt: riderNormDateTime_(cell('CREATED_AT')),
     requestedBy: String(cell('REQUESTED_BY') == null ? '' : cell('REQUESTED_BY')).trim(),
     type: String(cell('TYPE') == null ? '' : cell('TYPE')).trim().toUpperCase(),
     riderName: String(cell('RIDER_NAME') == null ? '' : cell('RIDER_NAME')).trim(),
-    phone: riderDigitsPhone_(cell('PHONE')),
+    phone: riderFixPhoneDigits_(cell('PHONE')),
     targetActive: riderActiveNorm_(cell('TARGET_ACTIVE')),
     branch: String(cell('BRANCH') == null ? '' : cell('BRANCH')).trim(),
     role: String(cell('ROLE') == null ? '' : cell('ROLE')).trim(),
     note: String(cell('NOTE') == null ? '' : cell('NOTE')).trim(),
     status: String(cell('STATUS') == null ? '' : cell('STATUS')).trim().toUpperCase(),
-    updatedAt: String(cell('UPDATED_AT') == null ? '' : cell('UPDATED_AT')).trim(),
+    updatedAt: riderNormDateTime_(cell('UPDATED_AT')),
     message: String(cell('RESULT_MSG') == null ? '' : cell('RESULT_MSG')).trim()
   };
 }
