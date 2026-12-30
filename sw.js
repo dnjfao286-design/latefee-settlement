@@ -1,5 +1,5 @@
-/* 지각비 정산 PWA 서비스 워커 v3 (v2.1.0) — network-first · 구버전 자동 갱신 · OneSignal 경로 보호 */
-var CACHE_NAME = 'latefee-settlement-v3';
+/* 지각비 정산 PWA 서비스 워커 v4 (v2.2.0) — network-first · 구버전 자동 갱신 · OneSignal 경로 보호 */
+var CACHE_NAME = 'latefee-settlement-v4';
 var CACHE_PREFIX = 'latefee-settlement-';
 var PRECACHE = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png', './apple-touch-icon.png', './favicon-96.png'];
 

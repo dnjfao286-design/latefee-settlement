@@ -391,8 +391,12 @@
 
   <script>
     var API_URL = 'https://script.google.com/macros/s/AKfycbwdKV9rTAUFD2zu4jxgaWONlx8VwCyyQp88kbyq4XY1tgOZICWfzKVT8IhiVV73oFJxTg/exec';
-    var BUILD_ID = 'latefee-settlement-v3';
-    var APP_VERSION = '2.1.0';
+    /* v2.2.0: 서울 수파베이스(team-attack-live) latefee-api 우선 호출 + 실패 시 기존 Apps Script 자동 폴백 */
+    var SB_URL = 'https://hmyukcqlynanbbzjtxbf.supabase.co/functions/v1/latefee-api';
+    var SB_TIMEOUT_MS = 4500;
+    var EDGE_ACTIONS = { checkName: 1, init: 1, login: 1, logout: 1, getState: 1, getDay: 1, changePassword: 1, voteMemo: 1, cancelRecord: 1, addLeave: 1, deleteLeave: 1, setSubstitute: 1, clearSubstitute: 1, saveSettings: 1, saveFixedOff: 1, addFeeBand: 1, updateFeeBand: 1, deleteFeeBand: 1, addAssignment: 1, updateAssignment: 1, deleteAssignment: 1, resetPassword: 1 };
+    var BUILD_ID = 'latefee-settlement-v4';
+    var APP_VERSION = '2.2.0';
     var MEMBERS = ['정승우', '이민기', '백두현', '최준수'];
     var ADMIN = '정승우';
     var DOW_NAMES = ['일', '월', '화', '수', '목', '금', '토'];
@@ -492,18 +496,45 @@
     window.addEventListener('popstate', onPopState);
 
     /* ── API ── */
-    function api(payload) {
-      return fetch(API_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(payload),
-        redirect: 'follow'
-      }).then(function (res) {
+    function postJson(url, body, timeoutMs) {
+      var opt = { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: body, redirect: 'follow' };
+      var timer = null;
+      if (timeoutMs && typeof AbortController !== 'undefined') {
+        try {
+          var ac = new AbortController();
+          opt.signal = ac.signal;
+          timer = setTimeout(function () { try { ac.abort(); } catch (e) {} }, timeoutMs);
+        } catch (e0) { timer = null; }
+      }
+      return fetch(url, opt).then(function (res) {
+        if (timer) clearTimeout(timer);
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.text();
+      }, function (e) {
+        if (timer) clearTimeout(timer);
+        throw e;
       }).then(function (text) {
         try { return JSON.parse(text); }
         catch (e) { throw new Error('응답을 해석할 수 없어요'); }
+      });
+    }
+    function edgeEligible(payload) {
+      if (!payload || !payload.action) return false;
+      if (payload.action === 'submitAttendance') return payload.kind === '메모' || payload.kind === 'memo';
+      return !!EDGE_ACTIONS[payload.action];
+    }
+    function api(payload) {
+      var body = JSON.stringify(payload);
+      if (!edgeEligible(payload)) return postJson(API_URL, body, 0);
+      return postJson(SB_URL, body, SB_TIMEOUT_MS).catch(function () {
+        /* 수파베이스 실패(네트워크·시간초과·5xx·JSON 오류) → 기존 Apps Script 자동 폴백 */
+        return postJson(API_URL, body, 0);
+      }).then(function (r) {
+        /* 수파베이스가 모르는 세션 토큰(예: 업데이트 전 기존 로그인)이면 기존 Apps Script로 한 번 더 시도 */
+        if (r && r.ok === false && r.code === 'UNAUTHORIZED' && payload && payload.token) {
+          return postJson(API_URL, body, 0).then(function (r2) { return (r2 && r2.ok) ? r2 : r; }).catch(function () { return r; });
+        }
+        return r;
       });
     }
     function call(payload) {
